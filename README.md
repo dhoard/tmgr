@@ -30,8 +30,12 @@ sudo install -m 755 bin/tmgr /usr/local/bin/tmgr
 ## Usage
 
 ```bash
-tmgr
+tmgr                      # open the interactive session list
+tmgr <session-name>       # attach directly to an existing session
 ```
+
+If `<session-name>` does not exist, tmgr prints the existing session names in
+alphabetical order and exits with a non-zero status.
 
 ### Keybindings
 

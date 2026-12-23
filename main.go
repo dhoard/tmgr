@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -468,19 +469,53 @@ func switchClient(name string) error {
 	return nil
 }
 
-// activateSelected activates the selected session, if any, using the action
-// that is valid in the current context: attach outside tmux, switch the
-// existing client inside tmux. It returns nil when no session was selected or
-// when m is not the app's model.
+// activateSession activates the named session using the action that is valid
+// in the current context: attach outside tmux, switch the existing client
+// inside tmux.
+func activateSession(name string) error {
+	if detectInsideTmux() {
+		return switchClientFn(name)
+	}
+	return attachSessionFn(name)
+}
+
+// activateSelected activates the selected session, if any. It returns nil
+// when no session was selected or when m is not the app's model.
 func activateSelected(m tea.Model) error {
 	finalModel, ok := m.(model)
 	if !ok || finalModel.selected == nil {
 		return nil
 	}
-	if finalModel.insideTmux {
-		return switchClientFn(finalModel.selected.Name)
+	return activateSession(finalModel.selected.Name)
+}
+
+// findSession returns the session with the exact given name, if present.
+func findSession(sessions []Session, name string) (Session, bool) {
+	for _, session := range sessions {
+		if session.Name == name {
+			return session, true
+		}
 	}
-	return attachSessionFn(finalModel.selected.Name)
+	return Session{}, false
+}
+
+// formatSessionList renders the session names in alphabetical order, one per
+// line.
+func formatSessionList(sessions []Session) string {
+	if len(sessions) == 0 {
+		return "No tmux sessions found.\n"
+	}
+	names := make([]string, 0, len(sessions))
+	for _, session := range sessions {
+		names = append(names, session.Name)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, name := range names {
+		b.WriteString(name)
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 func main() {
@@ -488,11 +523,29 @@ func main() {
 		fmt.Printf("tmgr %s\n", version)
 		os.Exit(0)
 	}
+	if len(os.Args) > 2 {
+		fmt.Fprintln(os.Stderr, "usage: tmgr [session-name]")
+		os.Exit(2)
+	}
 
 	sessions, err := getSessions()
 	if err != nil {
 		fmt.Println(errorStyle.Render(fmt.Sprintf("Error: %v", err)))
 		os.Exit(1)
+	}
+
+	// With a session name argument, activate it directly without showing the TUI.
+	if len(os.Args) > 1 {
+		name := os.Args[1]
+		if _, ok := findSession(sessions, name); !ok {
+			fmt.Print(formatSessionList(sessions))
+			os.Exit(1)
+		}
+		if err := activateSession(name); err != nil {
+			fmt.Println(errorStyle.Render(fmt.Sprintf("Error: %v", err)))
+			os.Exit(1)
+		}
+		return
 	}
 
 	p := tea.NewProgram(initialModel(sessions))

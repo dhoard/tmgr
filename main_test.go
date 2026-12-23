@@ -493,3 +493,63 @@ func TestActivateSelectedInsideSwitchErrorPropagates(t *testing.T) {
 		t.Errorf("attach must not be attempted after a switch failure, got %v", *attached)
 	}
 }
+
+func TestFindSession(t *testing.T) {
+	sessions := []Session{{Name: "dev"}, {Name: "main"}}
+
+	if s, ok := findSession(sessions, "main"); !ok || s.Name != "main" {
+		t.Errorf("expected to find main, got %+v ok=%v", s, ok)
+	}
+	if _, ok := findSession(sessions, "missing"); ok {
+		t.Error("expected missing session not to be found")
+	}
+	if _, ok := findSession(sessions, "ma"); ok {
+		t.Error("expected exact-name match only")
+	}
+}
+
+func TestFormatSessionListAlphabetical(t *testing.T) {
+	sessions := []Session{{Name: "zeta"}, {Name: "alpha"}, {Name: "mid"}}
+	want := "alpha\nmid\nzeta\n"
+	if got := formatSessionList(sessions); got != want {
+		t.Errorf("expected %q, got %q", want, got)
+	}
+}
+
+func TestFormatSessionListEmpty(t *testing.T) {
+	want := "No tmux sessions found.\n"
+	if got := formatSessionList(nil); got != want {
+		t.Errorf("expected %q, got %q", want, got)
+	}
+}
+
+func TestActivateSessionOutsideCallsAttach(t *testing.T) {
+	setInsideTmux(t, false)
+	sentinel := errors.New("boom")
+	attached, switched := stubActivation(t, sentinel, nil)
+
+	if err := activateSession("dev"); err != sentinel {
+		t.Fatalf("expected sentinel error, got: %v", err)
+	}
+	if len(*attached) != 1 || (*attached)[0] != "dev" {
+		t.Errorf("expected attach for %q, got %v", "dev", *attached)
+	}
+	if len(*switched) != 0 {
+		t.Errorf("switch must not be called outside tmux, got %v", *switched)
+	}
+}
+
+func TestActivateSessionInsideCallsSwitch(t *testing.T) {
+	setInsideTmux(t, true)
+	attached, switched := stubActivation(t, nil, nil)
+
+	if err := activateSession("dev"); err != nil {
+		t.Fatalf("expected nil, got: %v", err)
+	}
+	if len(*switched) != 1 || (*switched)[0] != "dev" {
+		t.Errorf("expected switch to %q, got %v", "dev", *switched)
+	}
+	if len(*attached) != 0 {
+		t.Errorf("attach must not be called inside tmux, got %v", *attached)
+	}
+}
