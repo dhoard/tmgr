@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -82,9 +83,10 @@ type model struct {
 	insideTmux     bool
 }
 
-// Test seams for the tmux-backed functions used in the create flow
+// Test seams for the tmux-backed functions used in the create and rename flows
 var (
 	createSessionFn = createSession
+	renameSessionFn = renameSession
 	getSessionsFn   = getSessions
 )
 
@@ -119,8 +121,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "enter":
-				if m.newName != "" {
-					err := renameSession(m.sessions[m.cursor].Name, m.newName)
+				if m.newName != "" && m.newName != m.sessions[m.cursor].Name {
+					err := renameSessionFn(m.sessions[m.cursor].Name, m.newName)
 					if err != nil {
 						m.createErr = err.Error()
 					} else {
@@ -151,14 +153,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "backspace":
-				if len(m.newName) > 0 {
-					m.newName = m.newName[:len(m.newName)-1]
-				}
+				m.newName = trimLastRune(m.newName)
 				return m, nil
 
 			default:
-				s := msg.String()
-				if len(s) == 1 {
+				if s := msg.String(); isTypedRune(s) {
 					m.newName += s
 				}
 				return m, nil
@@ -204,14 +203,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "backspace":
-				if len(m.newSessionName) > 0 {
-					m.newSessionName = m.newSessionName[:len(m.newSessionName)-1]
-				}
+				m.newSessionName = trimLastRune(m.newSessionName)
 				return m, nil
 
 			default:
-				s := msg.String()
-				if len(s) == 1 {
+				if s := msg.String(); isTypedRune(s) {
 					m.newSessionName += s
 				}
 				return m, nil
@@ -243,7 +239,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "r":
 			if len(m.sessions) > 0 {
 				m.renaming = true
-				m.newName = ""
+				m.newName = m.sessions[m.cursor].Name
 				m.createErr = ""
 			}
 
@@ -360,6 +356,20 @@ func createSession(name string) error {
 // it replaces ':' and '.' with '_'.
 func tmuxSessionName(name string) string {
 	return strings.NewReplacer(":", "_", ".", "_").Replace(name)
+}
+
+// trimLastRune removes the final rune from s, returning "" for an empty string.
+func trimLastRune(s string) string {
+	if s == "" {
+		return ""
+	}
+	_, size := utf8.DecodeLastRuneInString(s)
+	return s[:len(s)-size]
+}
+
+// isTypedRune reports whether a key message string is a single typed rune.
+func isTypedRune(s string) bool {
+	return utf8.RuneCountInString(s) == 1
 }
 
 // renameSession renames a tmux session

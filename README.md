@@ -44,7 +44,7 @@ alphabetical order and exits with a non-zero status.
 | ↑ / k         | Move up                                                             |
 | ↓ / j         | Move down                                                           |
 | Enter / Space | Attach to session (switch the client when running inside tmux)       |
-| r             | Rename session                                                      |
+| r             | Rename session (pre-filled with the current name)                   |
 | n             | Create new session                                                  |
 | q / Esc       | Quit                                                                |
 

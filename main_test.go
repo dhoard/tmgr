@@ -553,3 +553,233 @@ func TestActivateSessionInsideCallsSwitch(t *testing.T) {
 		t.Errorf("attach must not be called inside tmux, got %v", *attached)
 	}
 }
+
+// stubRenameFlow replaces the tmux-backed functions for the duration of a
+// rename test and records the rename requests made.
+func stubRenameFlow(t *testing.T, renameErr error, refreshed []Session, refreshErr error) *[]string {
+	t.Helper()
+	oldRename, oldGet := renameSessionFn, getSessionsFn
+	var calls []string
+	renameSessionFn = func(oldName, newName string) error {
+		calls = append(calls, oldName+"->"+newName)
+		return renameErr
+	}
+	getSessionsFn = func() ([]Session, error) { return refreshed, refreshErr }
+	t.Cleanup(func() { renameSessionFn, getSessionsFn = oldRename, oldGet })
+	return &calls
+}
+
+func TestRenamePrefillsExistingName(t *testing.T) {
+	m := initialModel([]Session{{Name: "alpha"}, {Name: "beta"}})
+	m.cursor = 1
+
+	m2, ok := pressKey(m, "r").(model)
+	if !ok {
+		t.Fatal("expected model")
+	}
+	if !m2.renaming {
+		t.Error("expected renaming mode after pressing r")
+	}
+	if m2.newName != "beta" {
+		t.Errorf("expected rename input pre-filled with %q, got %q", "beta", m2.newName)
+	}
+	if got := m2.View(); !strings.Contains(got, "Rename session to: beta") {
+		t.Errorf("view should show pre-filled name, got: %q", got)
+	}
+}
+
+func TestRenameEditingPrefilledName(t *testing.T) {
+	m := initialModel([]Session{{Name: "beta"}})
+	m, _ = pressKey(m, "r").(model)
+
+	m, _ = pressKey(m, "backspace").(model)
+	if m.newName != "bet" {
+		t.Errorf("expected %q after backspace, got %q", "bet", m.newName)
+	}
+	m, _ = pressKey(m, "x").(model)
+	if m.newName != "betx" {
+		t.Errorf("expected %q after typing, got %q", "betx", m.newName)
+	}
+}
+
+func TestRenameBackspaceRemovesWholeRune(t *testing.T) {
+	m := initialModel([]Session{{Name: "café"}})
+	m, _ = pressKey(m, "r").(model)
+	m, _ = pressKey(m, "backspace").(model)
+	if m.newName != "caf" {
+		t.Errorf("expected multi-byte rune removed intact, got %q", m.newName)
+	}
+	m, _ = pressKey(m, "é").(model)
+	if m.newName != "café" {
+		t.Errorf("expected typed multi-byte rune appended, got %q", m.newName)
+	}
+}
+
+func TestRenameCancelLeavesSessionsUnchanged(t *testing.T) {
+	calls := stubRenameFlow(t, nil, nil, nil)
+
+	m := initialModel([]Session{{Name: "alpha"}})
+	m, _ = pressKey(m, "r").(model)
+	m, _ = pressKey(m, "z").(model)
+	m2, _ := pressKey(m, "esc").(model)
+
+	if m2.renaming || m2.newName != "" {
+		t.Errorf("expected rename mode cleared, got renaming=%v name=%q", m2.renaming, m2.newName)
+	}
+	if m2.quitting {
+		t.Error("esc in rename mode must cancel, not quit")
+	}
+	if len(*calls) != 0 {
+		t.Errorf("cancel must not invoke tmux, got %v", *calls)
+	}
+	if m2.sessions[0].Name != "alpha" {
+		t.Errorf("sessions must be unchanged, got %+v", m2.sessions)
+	}
+}
+
+func TestRenameUnchangedNameIsNoop(t *testing.T) {
+	calls := stubRenameFlow(t, nil, nil, nil)
+
+	m := initialModel([]Session{{Name: "alpha"}})
+	m, _ = pressKey(m, "r").(model)
+	m2, _ := pressKey(m, "enter").(model)
+
+	if len(*calls) != 0 {
+		t.Errorf("unchanged name must not invoke tmux, got %v", *calls)
+	}
+	if m2.renaming || m2.newName != "" {
+		t.Errorf("expected rename mode cleared, got renaming=%v name=%q", m2.renaming, m2.newName)
+	}
+	if m2.createErr != "" {
+		t.Errorf("unexpected error: %q", m2.createErr)
+	}
+}
+
+func TestRenameSuccessRefreshesAndSelects(t *testing.T) {
+	calls := stubRenameFlow(t, nil, []Session{{Name: "alpha"}, {Name: "gamma"}}, nil)
+
+	m := initialModel([]Session{{Name: "alpha"}, {Name: "beta"}})
+	m.cursor = 1
+	m, _ = pressKey(m, "r").(model)
+	for i := 0; i < 4; i++ {
+		m, _ = pressKey(m, "backspace").(model)
+	}
+	for _, k := range []string{"g", "a", "m", "m", "a"} {
+		m, _ = pressKey(m, k).(model)
+	}
+	m2, _ := pressKey(m, "enter").(model)
+
+	if len(*calls) != 1 || (*calls)[0] != "beta->gamma" {
+		t.Fatalf("expected rename beta->gamma, got %v", *calls)
+	}
+	if m2.renaming || m2.newName != "" {
+		t.Errorf("expected rename mode cleared, got renaming=%v name=%q", m2.renaming, m2.newName)
+	}
+	if m2.createErr != "" {
+		t.Errorf("unexpected error: %q", m2.createErr)
+	}
+	if len(m2.sessions) != 2 || m2.sessions[1].Name != "gamma" {
+		t.Errorf("expected refreshed list, got %+v", m2.sessions)
+	}
+	if m2.cursor != 1 {
+		t.Errorf("expected cursor on renamed session (1), got %d", m2.cursor)
+	}
+}
+
+func TestRenameNormalizedTargetMovesCursor(t *testing.T) {
+	calls := stubRenameFlow(t, nil, []Session{{Name: "alpha"}, {Name: "a_b"}}, nil)
+
+	m := initialModel([]Session{{Name: "alpha"}, {Name: "beta"}})
+	m.cursor = 0
+	m, _ = pressKey(m, "r").(model)
+	m.newName = "a:b"
+	m2, _ := pressKey(m, "enter").(model)
+
+	if len(*calls) != 1 || (*calls)[0] != "alpha->a:b" {
+		t.Fatalf("expected rename alpha->a:b, got %v", *calls)
+	}
+	if m2.cursor != 1 {
+		t.Errorf("expected cursor on tmux-normalized name a_b (1), got %d", m2.cursor)
+	}
+}
+
+func TestRenameFailureShowsInlineError(t *testing.T) {
+	calls := stubRenameFlow(t, errors.New("duplicate session: alpha: exit status 1"), nil, nil)
+
+	m := initialModel([]Session{{Name: "alpha"}, {Name: "beta"}})
+	m.cursor = 1
+	m, _ = pressKey(m, "r").(model)
+	m.newName = "alpha"
+	m2, _ := pressKey(m, "enter").(model)
+
+	if len(*calls) != 1 || (*calls)[0] != "beta->alpha" {
+		t.Fatalf("expected rename beta->alpha, got %v", *calls)
+	}
+	if m2.renaming {
+		t.Error("expected return to list mode on failure")
+	}
+	if m2.createErr == "" {
+		t.Error("expected createErr to be set")
+	}
+	if got := m2.View(); !strings.Contains(got, "Error: duplicate session: alpha") {
+		t.Errorf("view should show inline error, got: %q", got)
+	}
+	if len(m2.sessions) != 2 || m2.sessions[1].Name != "beta" {
+		t.Errorf("list must be unchanged on failure, got %+v", m2.sessions)
+	}
+
+	// Error clears when reopening rename mode, and the input is pre-filled.
+	m3, _ := pressKey(m2, "r").(model)
+	if m3.createErr != "" {
+		t.Error("expected createErr cleared on r")
+	}
+	if m3.newName != "beta" {
+		t.Errorf("expected rename input pre-filled with %q, got %q", "beta", m3.newName)
+	}
+}
+
+func TestRenameSessionIntegration(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	oldName := "tmgr-test-" + suffix
+	newName := "tmgr-test-renamed-" + suffix
+	otherName := "tmgr-test-other-" + suffix
+	if err := createSession(oldName); err != nil {
+		t.Skipf("tmux environment unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "kill-session", "-t", newName).Run()
+		_ = exec.Command("tmux", "kill-session", "-t", oldName).Run()
+	})
+	if err := createSession(otherName); err != nil {
+		t.Skipf("tmux environment unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "kill-session", "-t", otherName).Run()
+	})
+
+	if err := renameSession(oldName, newName); err != nil {
+		t.Fatalf("renameSession: %v", err)
+	}
+	sessions, err := getSessions()
+	if err != nil {
+		t.Fatalf("getSessions: %v", err)
+	}
+	if _, ok := findSession(sessions, newName); !ok {
+		t.Errorf("renamed session %q not found in %v", newName, sessions)
+	}
+	if _, ok := findSession(sessions, oldName); ok {
+		t.Errorf("old session name %q still present in %v", oldName, sessions)
+	}
+
+	// Renaming onto an existing session name must fail so the UI error path
+	// is reachable.
+	if err := renameSession(newName, otherName); err == nil {
+		t.Error("expected duplicate session rename to fail")
+	} else if !strings.Contains(err.Error(), "duplicate session") {
+		t.Errorf("expected 'duplicate session' in error, got: %v", err)
+	}
+}
