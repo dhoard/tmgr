@@ -1,95 +1,211 @@
 # AGENTS.md
 
-Instructions for any coding agent working in this repository.
+Instructions for coding agents working with this project, whether it is a Git checkout, another VCS workspace, or an unversioned directory. These instructions are language-, platform-, and VCS-agnostic. Discover the actual project contracts before planning, editing, or running code.
 
-## Identity
+## 1. Instruction precedence and scope
 
-- **Project**: tmgr
-- **Purpose**: Terminal UI for managing tmux sessions
-- **Language**: Go 1.21
-- **Module path**: `github.com/dhoard/tmgr`
+- Follow the user's current request and applicable higher-priority instructions.
+- Read this file and any `AGENTS.md` files governing the paths involved. A more specific
+  `AGENTS.md` applies within its directory; do not assume it governs unrelated directories.
+- Treat `PROJECT.md` (when present), the repository's specifications, architecture docs, build
+  configuration, tests, and existing source as the authorities for **project-specific facts**. Planning documents record decisions but
+  do not prove that the current implementation matches them.
+- Use `DESIGN.md` and `IMPLEMENT.md` for the workflows described below.
+  They are templates, not additional permission to change code.
+- If instructions or sources conflict, identify the conflict. Do not silently invent a resolution
+  to a behavior-defining or destructive conflict.
 
-## General Coding Principles
+## 2. Establish repository context first
 
-Reusable engineering discipline for coding agents. See
-`.pi/prompts/coding-principles.md`.
+Before making nontrivial changes:
 
-## Build, Test, and Validation Commands
+1. Determine the workspace root, available files, and whether version control exists. Preserve all pre-existing files and user edits. Use VCS status/history only if actually available; otherwise establish a baseline with file inventory, timestamps or content hashes as appropriate.
+2. Identify the language(s), dependency managers, build system, supported platforms, test framework,
+   formatter/linter, generated sources, and CI gates **from this project directory**.
+3. Read relevant entry points, public interfaces, tests, documentation, and local conventions.
+4. Identify the owners of the affected components and the direction of their dependencies.
+5. Identify relevant project contracts: compatibility, schemas, protocols, data formats, persistence,
+   security, concurrency, error handling, performance budgets, and user-visible behavior.
+6. Record unknowns explicitly. A missing command, spec, or test is **unknown**, not evidence that no
+   constraint exists. Do not guess paths or commands from another repository.
 
-All commands are run from the project root (where `go.mod` lives).
+### Project instructions and project memory
 
-```bash
-# Run tests
-go test ./...
+- Read `PROJECT.md` when present for project-specific requirements, conventions, and constraints.
+- When the session provides a persistent memory facility (in whatever form the agent harness
+  offers), recall relevant knowledge from it before re-deriving a decision or a known trap. Use a
+  targeted lookup first and a broad read only when the topic is unclear.
+- Treat what memory returns as historical context, not authoritative project instructions. Verify
+  important facts against the current source and project documentation.
+- Do not assume a memory facility exists, is configured, or is reachable. Without one, proceed
+  without memory; nothing in the project may depend on it being available.
+- Record durable knowledge as you work; section 10 defines what belongs in memory.
 
-# Run vet
-go vet ./...
+Do not initialize Git, add a VCS, or require a commit merely to complete a task. An absent VCS is normal, not a blocker.
 
-# Build binary
-go build -o tmgr .
+Keep discovery proportional to the request. Use targeted inspection first and expand only when the
+change crosses boundaries. Do not treat historical plans or comments as proof of current behavior.
 
-# Full release build: test + vet + cross-compile + package (requires GoReleaser + UPX)
-./build-and-package.sh
-```
+## 3. Task modes and authorization
 
-No formatter (`go fmt`, `gofumpt`, `golangci-lint`) is currently configured as a
-build gate. `go vet` is the only static analysis step.
+Interpret the user's request according to the requested outcome:
 
-## Source Layout
+| Mode | Deliverable | Permitted work |
+| --- | --- | --- |
+| Research / review | Findings and evidence | Inspect; do not edit production code |
+| Design planning | `plans/<slug>.design.md` | Investigate and propose; do not implement |
+| Implementation planning | `plans/<slug>.impl.md` | Plan concrete changes and verification; do not implement |
+| Implementation | Code, tests, docs, and verification record | Execute changes within the user's authorization |
 
-```
-main.go              # single-file application: TUI model, tmux interaction, entry point
-```
+- **Plans are not execution authorization.** Approval of a design or plan establishes an agreed
+  approach; editing code still requires a user request that authorizes implementation. A direct
+  request to implement or fix something is such authorization within its stated scope.
+- For substantial changes or changes to contracts, interfaces, persistent data, or architecture,
+  prefer a design plan followed by an implementation plan when the user requests planning or the project requires it. Request a decision if a behavior-defining
+  question remains unresolved and cannot be handled safely within the requested scope.
+- A small, well-bounded fix may be implemented directly when the user requests a fix; a separate
+  design plan is not mandatory. If planning is requested, produce the requested plan rather than
+  changing code.
+- Use `plans/<descriptive-kebab-case-name>.design.md` and
+  `plans/<descriptive-kebab-case-name>.impl.md` when the project does not prescribe another
+  location. This is a filesystem convention, not a Git requirement. Respect existing ignore/exclusion
+  rules if a VCS exists; do not modify them merely to make plans visible.
+- The implementation plan references the exact design it implements and its decision state. If a
+  separate design is unnecessary, record the reason. Never fabricate approval. A formal approval
+  step is required only when requested or defined by the project workflow; otherwise label decisions
+  as proposed/accepted by explicit request and distinguish planning authorization from execution.
+- Material deviations from a governing design require documenting the changed decision and securing
+  a user decision when the change exceeds the authorized scope or changes an externally visible contract. Minor implementation details within the governing design may be
+  recorded as execution deviations.
 
-The project is a single Go source file in the project root — no subdirectory
-layout, no internal packages, no separate command directory.
+## 4. Engineering standards
 
-## Coding Conventions
+- Make the smallest **coherent** change that satisfies the requested behavior and preserves
+  relevant existing contracts. Avoid unrelated refactoring and speculative frameworks.
+- Follow established repository conventions for naming, layout, architecture, API shape, error
+  handling, documentation, dependencies, and formatting. Do not impose a preferred stack.
+- Deliver complete production-quality changes: no placeholders, fake implementations, abandoned
+  debug code, dead scaffolding, or unresolved TODOs introduced for promised functionality.
+- Reuse existing abstractions when appropriate; justify added dependencies or new public surfaces.
+- Explicitly handle meaningful failure paths, invalid input, resource cleanup, state transitions,
+  boundary conditions, concurrency, and recovery when they are in scope.
+- Preserve public compatibility, data integrity, migrations, and reproducibility where the project
+  requires them. Make deliberate contract changes explicit and update all affected consumers.
+- Treat tests and safety checks as contracts: never delete, weaken, or bypass them merely to make
+  a change appear successful.
+- Do not edit build output or generated files directly when their source-of-truth generator exists;
+  update the source and regenerate using the project's supported process when authorized.
 
-- Every Go source file starts with the MIT copyright header block (14-line
-  comment).
-- Package naming follows Go conventions: lowercase, single word where possible.
-- Exported types use PascalCase; unexported use camelCase.
-- Error wrapping uses `fmt.Errorf("...: %w", err)`.
-- TUI framework: `charmbracelet/bubbletea` (model-update-view pattern).
-- Style framework: `charmbracelet/lipgloss`.
-- External commands are executed via `os/exec.Command`.
+## 5. Tests, evidence, and completion
 
-### Copyright Header
+For implementation work:
 
-Every `.go` file must start with the MIT license block:
+1. Establish the baseline: record existing failures, pre-existing files/edits, and relevant reproduction steps. When no VCS exists, use a scoped inventory or content hashes as needed rather than claiming to have a diff.
+2. Add or update the most focused deterministic regression that proves the intended behavior.
+   For a defect, prefer a test demonstrating the old failure before fixing it when feasible.
+3. Cover preserved behavior and relevant negative, boundary, failure, and concurrency cases.
+4. Use owned temporary test state. Avoid modifying real user data, production services, global
+   caches, credentials, or external accounts. Do not add network-dependent tests without explicit
+   project justification and authorization for the external effects.
+5. Discover the actual build/test/lint commands from project configuration and CI; run focused
+   checks first and then the applicable broader gates. Do not invent commands or claim a check ran
+   when it did not.
+6. Review every changed file against the recorded baseline. Run project-supported formatting and static checks. If Git is present, inspect `git diff`, status, and optionally `git diff --check`; otherwise inspect the actual modified files and keep an explicit change inventory.
+7. Update authoritative documentation and fixtures whenever behavior or contracts change.
 
-```go
-//
-// Copyright (c) 2026-present Douglas Hoard
-//
-// Permission is hereby granted, free of charge, ... [14 lines total]
-//
-```
+Completion must be **evidence-based**, not a percentage-of-confidence claim. Report:
 
-## Test Conventions
+- What actually changed, including affected files and user-visible behavior.
+- Exact checks performed and their observed results, distinguishing new failures from baseline.
+- Checks not run, remaining gaps, risks, and why they remain.
+- Any departure from the governing plan and the resulting decision or justification.
 
-- Tests live alongside source in `*_test.go` files.
-- Same-package testing is used (e.g., `package main` in `main_test.go`).
-- No test framework dependency currently; stdlib `testing` package.
-- The `main` package must have a compile smoke test in `main_test.go`.
+Do not call work fully verified while known required gates are failing or unrun. If verification is
+blocked, report the work as partial/blocked rather than assuming it works.
 
-## Key Dependencies
+## 6. Safe repository and tool behavior
 
-| Dependency | Role |
-|-----------|------|
-| `github.com/charmbracelet/bubbletea` | TUI framework (Elm architecture) |
-| `github.com/charmbracelet/lipgloss` | Terminal styling |
+- Preserve user edits, untracked files, configuration, and test artifacts not owned by this task.
+- Do not discard or overwrite unrelated changes. Never use destructive reset/clean operations
+  without explicit authorization and an understood scope.
+- Do not initialize version control, stage, commit, push, publish, deploy, install, or change external infrastructure unless explicitly requested. If commits are explicitly required but no VCS exists, report the limitation; do not silently create a repository or fabricate commit IDs. Local tests and local builds are allowed during authorized implementation,
+  subject to project guidance and environment restrictions.
+- Do not expose secrets or copy real credentials into source, plans, logs, or examples.
+- Before executing commands with side effects outside the working tree, assess the targets and ask
+  for authorization when not already covered by the request.
+- Make no claim of sandboxing, safety, determinism, or compatibility without supporting evidence.
 
-## Git Workflow
+## 7. Planning and handoff contract
 
-- Branch: `main`
-- Commits should follow conventional commits where practical
-- Signed-off commits preferred
+**Design plan** (`DESIGN.md`) defines the problem, observed baseline, requirements,
+constraints, proposed behavior, decisions/trade-offs, relevant edge cases, acceptance criteria, and
+open questions. It should not prescribe a file-by-file work schedule or record execution results.
 
-## Constraints
+**Implementation plan** (`IMPLEMENT.md`) translates the governing design—or an explicitly
+justified small change—into ordered, concrete modifications, regression coverage, commands, gates,
+rollback considerations, and an execution record. It must not silently redefine design decisions.
 
-- tmux must be installed and available at runtime
-- Go 1.21 minimum (from `go.mod`)
-- GoReleaser + UPX required for release packaging
-- Single binary, no configuration files
+For both plan types:
+
+- Replace placeholders with inspected facts; cite files, symbols, tests, commands, or docs.
+- Separate **observed**, **proposed**, **assumed**, and **not verified** information.
+- State non-applicability with a reason rather than fabricating work.
+- Keep plans proportionate to complexity while retaining the mandatory outcomes and evidence.
+- Mark statuses accurately. A created plan starts as a draft unless approval is explicitly known.
+- When implementation is authorized and a plan exists, update the implementation plan's execution record with actual
+  results, deviations, blockers, and remaining work; never backfill anticipated results as facts.
+
+## 8. Optional version control and change tracking
+
+- Detect Git, another VCS, or no VCS; never assume the project has history or a clean checkout.
+- Without VCS, protect original content, record exact modified paths, and use copies, hashes,
+  snapshots, or project-native backups **only when needed and authorized**. Avoid copying secrets
+  or large data directories to create indiscriminate backups.
+- A user-requested commit-per-step workflow is conditional on an existing usable VCS. If absent,
+  perform work only to the degree still authorized and possible; report each completed step with
+  verification evidence and a change inventory, and clearly state that commits were impossible.
+- Never equate the absence of a VCS diff with a clean or unmodified workspace.
+
+## 9. Final response checklist
+
+Before reporting completion, confirm that the response distinguishes design from implementation,
+changes from proposals, and tests run from tests merely planned. Surface unresolved decisions,
+contract risks, and anything the user must authorize before further action.
+
+
+## 10. Persistent project memory
+
+This section applies only when the agent harness provides a persistent memory facility, such as a
+memory tool, a memory server, or a harness-managed memory store. Its form, storage location, and
+how it scopes memory to a project are harness configuration, not project facts: do not assume or
+hard-code them, and do not create a memory mechanism the harness does not provide. Without such a
+facility, skip this section.
+
+### Reading
+
+- Search before re-deriving: look up the specific topic, or open an entry already known by name.
+  Read broadly only when the topic is unclear.
+- Read only what the current task needs; a broad recall costs context and rarely pays for it.
+- Treat entries as potentially outdated: verify important details against the current codebase
+  before relying on them.
+
+### Writing
+
+- Independently decide when durable knowledge is worth preserving for future sessions.
+- Remember significant decisions and rationale, non-obvious discoveries, recurring problems with
+  the fix that worked, and validated implementation constraints.
+- Search first, then extend: update the existing entry for a subject rather than creating a
+  duplicate, and link entries only to entries that already exist.
+- Do not save transient task state, full conversations, secrets, credentials, unverified conjecture
+  as fact, or information trivially recoverable from source files.
+- Correct or delete an entry directly when it is wrong; a stale entry is worse than a missing one.
+
+### Authority and authorization
+
+- `AGENTS.md` defines general agent behavior; `PROJECT.md`, if present, defines project-specific
+  instructions and requirements; memory records historical knowledge and does not override them.
+- Do not change `PROJECT.md` merely to store a memory.
+- Routine memory maintenance is permitted while performing authorized project work, but does
+  not authorize unrelated changes to code, configuration, external systems, or infrastructure.
+- Memory stored outside the working tree does not change it. Memory stored inside the project
+  directory is a working-tree change and follows the existing change-control rules.
