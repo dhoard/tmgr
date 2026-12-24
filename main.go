@@ -538,6 +538,7 @@ const (
 	actionList
 	actionVersion
 	actionAttach
+	actionAttachOrCreate
 )
 
 // cliArgs holds the parsed command line.
@@ -547,7 +548,7 @@ type cliArgs struct {
 }
 
 // usageLine is the one-line usage summary printed for usage errors.
-const usageLine = "usage: tmgr [--help] [--list] [--version] [session-name]"
+const usageLine = "usage: tmgr [--help] [--list] [--version] [--attach <name>] [session-name]"
 
 // helpText is the plain-text help printed by --help.
 const helpText = `tmgr - terminal UI for managing tmux sessions
@@ -562,6 +563,9 @@ Arguments:
                   are printed and tmgr exits with status 1.
 
 Options:
+  --attach <name> Attach to the named tmux session, creating it when it does
+                  not exist. When tmgr runs inside tmux, the current client is
+                  switched to it instead.
   --help          Show this help and exit
   --list          List tmux session names, one per line, and exit
   --version       Show version information and exit
@@ -569,18 +573,24 @@ Options:
 Examples:
   tmgr                Open the interactive session list
   tmgr dev            Attach to (or switch to) the session named dev
+  tmgr --attach dev   Attach to the session named dev, creating it if needed
   tmgr --list         Print the available session names
 
 Short options are not supported; use the long options listed above.
 `
 
-// parseArgs interprets the command-line arguments. It accepts at most one
-// argument: one of the long options or a session name. Any other argument
-// starting with '-' is rejected, so no short options are recognized.
+// parseArgs interprets the command-line arguments. It accepts one of the long
+// options or a session name, optionally with a value for --attach. Any other
+// argument starting with '-' is rejected, so no short options are recognized.
 func parseArgs(args []string) (cliArgs, error) {
 	if len(args) == 0 {
 		return cliArgs{action: actionTUI}, nil
 	}
+
+	if args[0] == "--attach" || strings.HasPrefix(args[0], "--attach=") {
+		return parseAttach(args)
+	}
+
 	if len(args) > 1 {
 		return cliArgs{}, fmt.Errorf("too many arguments")
 	}
@@ -598,6 +608,35 @@ func parseArgs(args []string) (cliArgs, error) {
 		return cliArgs{}, fmt.Errorf("unknown option %q", arg)
 	}
 	return cliArgs{action: actionAttach, session: arg}, nil
+}
+
+// parseAttach parses "--attach <name>" or "--attach=<name>". The session name
+// must be present and must not start with '-', which tmux would misread as an
+// option.
+func parseAttach(args []string) (cliArgs, error) {
+	var name string
+	if args[0] == "--attach" {
+		if len(args) < 2 {
+			return cliArgs{}, fmt.Errorf("option --attach requires a session name")
+		}
+		if len(args) > 2 {
+			return cliArgs{}, fmt.Errorf("too many arguments")
+		}
+		name = args[1]
+	} else {
+		if len(args) > 1 {
+			return cliArgs{}, fmt.Errorf("too many arguments")
+		}
+		name = strings.TrimPrefix(args[0], "--attach=")
+	}
+
+	if name == "" {
+		return cliArgs{}, fmt.Errorf("option --attach requires a session name")
+	}
+	if strings.HasPrefix(name, "-") {
+		return cliArgs{}, fmt.Errorf("invalid session name %q: must not start with '-'", name)
+	}
+	return cliArgs{action: actionAttachOrCreate, session: name}, nil
 }
 
 // run executes the command line described by args and returns the process exit
@@ -633,11 +672,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprint(stdout, formatSessionList(sessions))
 			return 1
 		}
-		if err := activateSession(opts.session); err != nil {
-			fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
-			return 1
-		}
-		return 0
+		return activateAndReport(opts.session, stdout)
+	case actionAttachOrCreate:
+		return attachOrCreate(opts.session, sessions, stdout)
 	}
 
 	p := tea.NewProgram(initialModel(sessions))
@@ -655,6 +692,42 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// activateAndReport activates the named session and reports any failure,
+// returning the process exit code.
+func activateAndReport(name string, stdout io.Writer) int {
+	if err := activateSession(name); err != nil {
+		fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
+		return 1
+	}
+	return 0
+}
+
+// attachOrCreate activates the named session, creating it detached first when
+// it does not exist. The name is normalized with tmuxSessionName so the
+// lookup, create, and activation all use the name tmux stores. If creation
+// fails but the session exists when re-listed (a concurrent creator won the
+// race), activation still proceeds. A session created here is kept even if
+// activation fails.
+func attachOrCreate(name string, sessions []Session, stdout io.Writer) int {
+	target := tmuxSessionName(name)
+
+	if _, ok := findSession(sessions, target); !ok {
+		if err := createSessionFn(target); err != nil {
+			refreshed, getErr := getSessionsFn()
+			if getErr != nil {
+				fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
+				return 1
+			}
+			if _, ok := findSession(refreshed, target); !ok {
+				fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
+				return 1
+			}
+		}
+	}
+
+	return activateAndReport(target, stdout)
 }
 
 func main() {

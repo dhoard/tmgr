@@ -798,6 +798,19 @@ func stubGetSessions(t *testing.T, sessions []Session, err error) *int {
 	return &calls
 }
 
+// stubCreateSession replaces session creation and records the requested names.
+func stubCreateSession(t *testing.T, createErr error) *[]string {
+	t.Helper()
+	old := createSessionFn
+	var names []string
+	createSessionFn = func(name string) error {
+		names = append(names, name)
+		return createErr
+	}
+	t.Cleanup(func() { createSessionFn = old })
+	return &names
+}
+
 // runCLI runs the command line with captured output streams.
 func runCLI(t *testing.T, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
@@ -818,6 +831,15 @@ func TestParseArgs(t *testing.T) {
 		{name: "list", args: []string{"--list"}, want: cliArgs{action: actionList}},
 		{name: "version", args: []string{"--version"}, want: cliArgs{action: actionVersion}},
 		{name: "session name attaches", args: []string{"dev"}, want: cliArgs{action: actionAttach, session: "dev"}},
+		{name: "attach option with name", args: []string{"--attach", "dev"}, want: cliArgs{action: actionAttachOrCreate, session: "dev"}},
+		{name: "attach option with equals name", args: []string{"--attach=dev"}, want: cliArgs{action: actionAttachOrCreate, session: "dev"}},
+		{name: "attach option without name", args: []string{"--attach"}, wantErr: true},
+		{name: "attach option with empty equals name", args: []string{"--attach="}, wantErr: true},
+		{name: "attach option with empty name", args: []string{"--attach", ""}, wantErr: true},
+		{name: "attach option with leading dash name", args: []string{"--attach", "-v"}, wantErr: true},
+		{name: "attach option with option as name", args: []string{"--attach", "--help"}, wantErr: true},
+		{name: "attach option with extra argument", args: []string{"--attach", "dev", "extra"}, wantErr: true},
+		{name: "attach equals option with extra argument", args: []string{"--attach=dev", "extra"}, wantErr: true},
 		{name: "short version option is rejected", args: []string{"-v"}, wantErr: true},
 		{name: "short help option is rejected", args: []string{"-h"}, wantErr: true},
 		{name: "short list option is rejected", args: []string{"-l"}, wantErr: true},
@@ -862,6 +884,7 @@ func TestRunHelp(t *testing.T) {
 		"Arguments:",
 		"session-name",
 		"Options:",
+		"  --attach <name>",
 		"  --help",
 		"  --list",
 		"  --version",
@@ -1060,5 +1083,236 @@ func TestRunAttachError(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "Error:") || !strings.Contains(stdout, "attach failed") {
 		t.Errorf("expected error message on stdout, got %q", stdout)
+	}
+}
+
+func TestRunAttachOrCreateExisting(t *testing.T) {
+	setInsideTmux(t, false)
+	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	created := stubCreateSession(t, errors.New("create must not be called"))
+	attached, switched := stubActivation(t, nil, nil)
+
+	code, stdout, stderr := runCLI(t, "--attach", "dev")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if stdout != "" || stderr != "" {
+		t.Errorf("expected no output, got stdout=%q stderr=%q", stdout, stderr)
+	}
+	if len(*created) != 0 {
+		t.Errorf("existing session must not be created, got %v", *created)
+	}
+	if len(*attached) != 1 || (*attached)[0] != "dev" {
+		t.Errorf("expected attach for dev, got %v", *attached)
+	}
+	if len(*switched) != 0 {
+		t.Errorf("switch must not be called outside tmux, got %v", *switched)
+	}
+}
+
+func TestRunAttachOrCreateExistingInsideTmux(t *testing.T) {
+	setInsideTmux(t, true)
+	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	created := stubCreateSession(t, errors.New("create must not be called"))
+	attached, switched := stubActivation(t, nil, nil)
+
+	code, _, _ := runCLI(t, "--attach=dev")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if len(*created) != 0 {
+		t.Errorf("existing session must not be created, got %v", *created)
+	}
+	if len(*switched) != 1 || (*switched)[0] != "dev" {
+		t.Errorf("expected switch to dev, got %v", *switched)
+	}
+	if len(*attached) != 0 {
+		t.Errorf("attach must not be called inside tmux, got %v", *attached)
+	}
+}
+
+func TestRunAttachOrCreateCreates(t *testing.T) {
+	setInsideTmux(t, false)
+	stubGetSessions(t, nil, nil)
+	created := stubCreateSession(t, nil)
+	attached, _ := stubActivation(t, nil, nil)
+
+	code, stdout, stderr := runCLI(t, "--attach", "dev")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if stdout != "" || stderr != "" {
+		t.Errorf("expected no output, got stdout=%q stderr=%q", stdout, stderr)
+	}
+	if len(*created) != 1 || (*created)[0] != "dev" {
+		t.Errorf("expected create for dev, got %v", *created)
+	}
+	if len(*attached) != 1 || (*attached)[0] != "dev" {
+		t.Errorf("expected attach for dev, got %v", *attached)
+	}
+}
+
+func TestRunAttachOrCreateCreatesAndSwitchesInsideTmux(t *testing.T) {
+	setInsideTmux(t, true)
+	stubGetSessions(t, nil, nil)
+	created := stubCreateSession(t, nil)
+	_, switched := stubActivation(t, nil, nil)
+
+	code, _, _ := runCLI(t, "--attach", "dev")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if len(*created) != 1 || (*created)[0] != "dev" {
+		t.Errorf("expected create for dev, got %v", *created)
+	}
+	if len(*switched) != 1 || (*switched)[0] != "dev" {
+		t.Errorf("expected switch to dev, got %v", *switched)
+	}
+}
+
+func TestRunAttachOrCreateNormalizesName(t *testing.T) {
+	setInsideTmux(t, false)
+	stubGetSessions(t, nil, nil)
+	created := stubCreateSession(t, nil)
+	attached, _ := stubActivation(t, nil, nil)
+
+	code, _, _ := runCLI(t, "--attach", "a.b:c")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if len(*created) != 1 || (*created)[0] != "a_b_c" {
+		t.Errorf("expected create for a_b_c, got %v", *created)
+	}
+	if len(*attached) != 1 || (*attached)[0] != "a_b_c" {
+		t.Errorf("expected attach for a_b_c, got %v", *attached)
+	}
+}
+
+func TestRunAttachOrCreateExistingNormalizedName(t *testing.T) {
+	setInsideTmux(t, false)
+	stubGetSessions(t, []Session{{Name: "a_b_c"}}, nil)
+	created := stubCreateSession(t, errors.New("create must not be called"))
+	attached, _ := stubActivation(t, nil, nil)
+
+	code, _, _ := runCLI(t, "--attach", "a.b:c")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if len(*created) != 0 {
+		t.Errorf("normalized existing session must not be created, got %v", *created)
+	}
+	if len(*attached) != 1 || (*attached)[0] != "a_b_c" {
+		t.Errorf("expected attach for a_b_c, got %v", *attached)
+	}
+}
+
+func TestRunAttachOrCreateCreateError(t *testing.T) {
+	setInsideTmux(t, false)
+	stubGetSessions(t, nil, nil)
+	stubCreateSession(t, errors.New("create failed"))
+	attached, switched := stubActivation(t, nil, nil)
+
+	code, stdout, stderr := runCLI(t, "--attach", "dev")
+	if code != 1 {
+		t.Errorf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stdout, "Error:") || !strings.Contains(stdout, "create failed") {
+		t.Errorf("expected error message on stdout, got %q", stdout)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr, got %q", stderr)
+	}
+	if len(*attached) != 0 || len(*switched) != 0 {
+		t.Errorf("session must not be activated after create failure: attach=%v switch=%v", *attached, *switched)
+	}
+}
+
+func TestRunAttachOrCreateRace(t *testing.T) {
+	setInsideTmux(t, false)
+	oldGet := getSessionsFn
+	calls := 0
+	getSessionsFn = func() ([]Session, error) {
+		calls++
+		if calls == 1 {
+			return nil, nil
+		}
+		return []Session{{Name: "dev"}}, nil
+	}
+	t.Cleanup(func() { getSessionsFn = oldGet })
+	stubCreateSession(t, errors.New("duplicate session: dev"))
+	attached, _ := stubActivation(t, nil, nil)
+
+	code, stdout, stderr := runCLI(t, "--attach", "dev")
+	if code != 0 {
+		t.Errorf("expected exit 0 when the session exists on re-list, got %d", code)
+	}
+	if stdout != "" || stderr != "" {
+		t.Errorf("expected no output, got stdout=%q stderr=%q", stdout, stderr)
+	}
+	if calls != 2 {
+		t.Errorf("expected a second session lookup after create failure, got %d calls", calls)
+	}
+	if len(*attached) != 1 || (*attached)[0] != "dev" {
+		t.Errorf("expected attach for dev, got %v", *attached)
+	}
+}
+
+func TestRunAttachOrCreateActivationError(t *testing.T) {
+	setInsideTmux(t, false)
+	stubGetSessions(t, nil, nil)
+	created := stubCreateSession(t, nil)
+	stubActivation(t, errors.New("attach failed"), nil)
+
+	code, stdout, stderr := runCLI(t, "--attach", "dev")
+	if code != 1 {
+		t.Errorf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stdout, "Error:") || !strings.Contains(stdout, "attach failed") {
+		t.Errorf("expected error message on stdout, got %q", stdout)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr, got %q", stderr)
+	}
+	if len(*created) != 1 || (*created)[0] != "dev" {
+		t.Errorf("expected create for dev, got %v", *created)
+	}
+}
+
+func TestRunAttachUsageErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "missing name", args: []string{"--attach"}, wantErr: "option --attach requires a session name"},
+		{name: "empty equals name", args: []string{"--attach="}, wantErr: "option --attach requires a session name"},
+		{name: "empty name", args: []string{"--attach", ""}, wantErr: "option --attach requires a session name"},
+		{name: "leading dash name", args: []string{"--attach", "-v"}, wantErr: `invalid session name "-v"`},
+		{name: "option as name", args: []string{"--attach", "--help"}, wantErr: `invalid session name "--help"`},
+		{name: "extra argument", args: []string{"--attach", "dev", "extra"}, wantErr: "too many arguments"},
+		{name: "extra argument after equals form", args: []string{"--attach=dev", "extra"}, wantErr: "too many arguments"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+
+			code, stdout, stderr := runCLI(t, tt.args...)
+			if code != 2 {
+				t.Errorf("expected exit 2, got %d", code)
+			}
+			if stdout != "" {
+				t.Errorf("expected empty stdout, got %q", stdout)
+			}
+			if !strings.Contains(stderr, tt.wantErr) {
+				t.Errorf("expected stderr to contain %q, got %q", tt.wantErr, stderr)
+			}
+			if !strings.Contains(stderr, usageLine) {
+				t.Errorf("expected stderr to contain usage %q, got %q", usageLine, stderr)
+			}
+			if *calls != 0 {
+				t.Errorf("usage error must not look up sessions, got %d calls", *calls)
+			}
+		})
 	}
 }
