@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -781,5 +782,283 @@ func TestRenameSessionIntegration(t *testing.T) {
 		t.Error("expected duplicate session rename to fail")
 	} else if !strings.Contains(err.Error(), "duplicate session") {
 		t.Errorf("expected 'duplicate session' in error, got: %v", err)
+	}
+}
+
+// stubGetSessions replaces the session lookup and records how often it ran.
+func stubGetSessions(t *testing.T, sessions []Session, err error) *int {
+	t.Helper()
+	old := getSessionsFn
+	calls := 0
+	getSessionsFn = func() ([]Session, error) {
+		calls++
+		return sessions, err
+	}
+	t.Cleanup(func() { getSessionsFn = old })
+	return &calls
+}
+
+// runCLI runs the command line with captured output streams.
+func runCLI(t *testing.T, args ...string) (code int, stdout, stderr string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code = run(args, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func TestParseArgs(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		want    cliArgs
+		wantErr bool
+	}{
+		{name: "no arguments opens TUI", args: nil, want: cliArgs{action: actionTUI}},
+		{name: "help", args: []string{"--help"}, want: cliArgs{action: actionHelp}},
+		{name: "list", args: []string{"--list"}, want: cliArgs{action: actionList}},
+		{name: "version", args: []string{"--version"}, want: cliArgs{action: actionVersion}},
+		{name: "session name attaches", args: []string{"dev"}, want: cliArgs{action: actionAttach, session: "dev"}},
+		{name: "short version option is rejected", args: []string{"-v"}, wantErr: true},
+		{name: "short help option is rejected", args: []string{"-h"}, wantErr: true},
+		{name: "short list option is rejected", args: []string{"-l"}, wantErr: true},
+		{name: "unknown long option is rejected", args: []string{"--bogus"}, wantErr: true},
+		{name: "end of options marker is rejected", args: []string{"--"}, wantErr: true},
+		{name: "two session names are rejected", args: []string{"a", "b"}, wantErr: true},
+		{name: "extra argument after help is rejected", args: []string{"--help", "x"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseArgs(tt.args)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("expected %+v, got %+v", tt.want, got)
+			}
+		})
+	}
+}
+
+func TestRunHelp(t *testing.T) {
+	calls := stubGetSessions(t, nil, errors.New("session lookup must not run for --help"))
+
+	code, stdout, stderr := runCLI(t, "--help")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr, got %q", stderr)
+	}
+	for _, want := range []string{
+		"Usage:",
+		"tmgr [options] [session-name]",
+		"Arguments:",
+		"session-name",
+		"Options:",
+		"  --help",
+		"  --list",
+		"  --version",
+		"Examples:",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("help should contain %q, got:\n%s", want, stdout)
+		}
+	}
+	if !strings.HasSuffix(stdout, "\n") {
+		t.Errorf("help should end with a newline, got %q", stdout)
+	}
+	if *calls != 0 {
+		t.Errorf("--help must not look up sessions, got %d calls", *calls)
+	}
+}
+
+func TestRunVersion(t *testing.T) {
+	calls := stubGetSessions(t, nil, errors.New("session lookup must not run for --version"))
+	oldVersion := version
+	version = "test-version"
+	t.Cleanup(func() { version = oldVersion })
+
+	code, stdout, stderr := runCLI(t, "--version")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if want := "tmgr test-version\n"; stdout != want {
+		t.Errorf("expected %q, got %q", want, stdout)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr, got %q", stderr)
+	}
+	if *calls != 0 {
+		t.Errorf("--version must not look up sessions, got %d calls", *calls)
+	}
+}
+
+func TestRunList(t *testing.T) {
+	stubGetSessions(t, []Session{{Name: "zeta"}, {Name: "alpha"}}, nil)
+
+	code, stdout, stderr := runCLI(t, "--list")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if want := "alpha\nzeta\n"; stdout != want {
+		t.Errorf("expected %q, got %q", want, stdout)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr, got %q", stderr)
+	}
+}
+
+func TestRunListEmpty(t *testing.T) {
+	stubGetSessions(t, nil, nil)
+
+	code, stdout, stderr := runCLI(t, "--list")
+	if code != 0 {
+		t.Errorf("expected exit 0 for an empty listing, got %d", code)
+	}
+	if want := "No tmux sessions found.\n"; stdout != want {
+		t.Errorf("expected %q, got %q", want, stdout)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr, got %q", stderr)
+	}
+}
+
+func TestRunListGetSessionsError(t *testing.T) {
+	stubGetSessions(t, nil, errors.New("tmux not found"))
+
+	code, stdout, stderr := runCLI(t, "--list")
+	if code != 1 {
+		t.Errorf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stdout, "Error:") || !strings.Contains(stdout, "tmux not found") {
+		t.Errorf("expected error message on stdout, got %q", stdout)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr, got %q", stderr)
+	}
+}
+
+func TestRunShortOptionsRejected(t *testing.T) {
+	for _, opt := range []string{"-v", "-h", "-l", "--bogus"} {
+		t.Run(opt, func(t *testing.T) {
+			calls := stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+
+			code, stdout, stderr := runCLI(t, opt)
+			if code != 2 {
+				t.Errorf("expected exit 2, got %d", code)
+			}
+			if stdout != "" {
+				t.Errorf("expected empty stdout, got %q", stdout)
+			}
+			want := fmt.Sprintf("unknown option %q", opt)
+			if !strings.Contains(stderr, want) {
+				t.Errorf("expected stderr to contain %q, got %q", want, stderr)
+			}
+			if !strings.Contains(stderr, usageLine) {
+				t.Errorf("expected stderr to contain usage %q, got %q", usageLine, stderr)
+			}
+			if *calls != 0 {
+				t.Errorf("unknown option must not look up sessions, got %d calls", *calls)
+			}
+		})
+	}
+}
+
+func TestRunTooManyArgs(t *testing.T) {
+	for _, args := range [][]string{{"a", "b"}, {"--help", "x"}, {"--list", "--version"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			calls := stubGetSessions(t, nil, nil)
+
+			code, stdout, stderr := runCLI(t, args...)
+			if code != 2 {
+				t.Errorf("expected exit 2, got %d", code)
+			}
+			if stdout != "" {
+				t.Errorf("expected empty stdout, got %q", stdout)
+			}
+			if !strings.Contains(stderr, "too many arguments") || !strings.Contains(stderr, usageLine) {
+				t.Errorf("expected usage error on stderr, got %q", stderr)
+			}
+			if *calls != 0 {
+				t.Errorf("usage error must not look up sessions, got %d calls", *calls)
+			}
+		})
+	}
+}
+
+func TestRunAttach(t *testing.T) {
+	setInsideTmux(t, false)
+	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	attached, switched := stubActivation(t, nil, nil)
+
+	code, stdout, stderr := runCLI(t, "dev")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if stdout != "" || stderr != "" {
+		t.Errorf("expected no output, got stdout=%q stderr=%q", stdout, stderr)
+	}
+	if len(*attached) != 1 || (*attached)[0] != "dev" {
+		t.Errorf("expected attach for dev, got %v", *attached)
+	}
+	if len(*switched) != 0 {
+		t.Errorf("switch must not be called outside tmux, got %v", *switched)
+	}
+}
+
+func TestRunAttachInsideTmuxSwitches(t *testing.T) {
+	setInsideTmux(t, true)
+	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	attached, switched := stubActivation(t, nil, nil)
+
+	code, _, _ := runCLI(t, "dev")
+	if code != 0 {
+		t.Errorf("expected exit 0, got %d", code)
+	}
+	if len(*switched) != 1 || (*switched)[0] != "dev" {
+		t.Errorf("expected switch to dev, got %v", *switched)
+	}
+	if len(*attached) != 0 {
+		t.Errorf("attach must not be called inside tmux, got %v", *attached)
+	}
+}
+
+func TestRunAttachMissingSession(t *testing.T) {
+	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	attached, switched := stubActivation(t, nil, nil)
+
+	code, stdout, stderr := runCLI(t, "missing")
+	if code != 1 {
+		t.Errorf("expected exit 1, got %d", code)
+	}
+	if stdout != "dev\n" {
+		t.Errorf("expected the session list, got %q", stdout)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr, got %q", stderr)
+	}
+	if len(*attached) != 0 || len(*switched) != 0 {
+		t.Errorf("missing session must not be activated: attach=%v switch=%v", *attached, *switched)
+	}
+}
+
+func TestRunAttachError(t *testing.T) {
+	setInsideTmux(t, false)
+	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	stubActivation(t, errors.New("attach failed"), nil)
+
+	code, stdout, _ := runCLI(t, "dev")
+	if code != 1 {
+		t.Errorf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stdout, "Error:") || !strings.Contains(stdout, "attach failed") {
+		t.Errorf("expected error message on stdout, got %q", stdout)
 	}
 }

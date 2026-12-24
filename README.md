@@ -32,10 +32,19 @@ sudo install -m 755 bin/tmgr /usr/local/bin/tmgr
 ```bash
 tmgr                      # open the interactive session list
 tmgr <session-name>       # attach directly to an existing session
+tmgr --list               # print session names, one per line, and exit
+tmgr --help               # show usage help and exit
+tmgr --version            # print the version and exit
 ```
 
 If `<session-name>` does not exist, tmgr prints the existing session names in
 alphabetical order and exits with a non-zero status.
+
+`--list` prints the session names in alphabetical order, one per line, and
+exits successfully even when there are no sessions.
+
+Only long options are supported; there are no short options. Any unrecognized
+option is rejected with a usage error and exit status 2.
 
 ### Keybindings
 

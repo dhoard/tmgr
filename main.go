@@ -16,6 +16,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"sort"
@@ -528,48 +529,134 @@ func formatSessionList(sessions []Session) string {
 	return b.String()
 }
 
-func main() {
-	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
-		fmt.Printf("tmgr %s\n", version)
-		os.Exit(0)
+// cliAction is the top-level command selected by parseArgs.
+type cliAction int
+
+const (
+	actionTUI cliAction = iota
+	actionHelp
+	actionList
+	actionVersion
+	actionAttach
+)
+
+// cliArgs holds the parsed command line.
+type cliArgs struct {
+	action  cliAction
+	session string
+}
+
+// usageLine is the one-line usage summary printed for usage errors.
+const usageLine = "usage: tmgr [--help] [--list] [--version] [session-name]"
+
+// helpText is the plain-text help printed by --help.
+const helpText = `tmgr - terminal UI for managing tmux sessions
+
+Usage:
+  tmgr [options] [session-name]
+
+Arguments:
+  session-name    Attach directly to the named tmux session. When tmgr runs
+                  inside tmux, the current client is switched to it instead.
+                  If the session does not exist, the available session names
+                  are printed and tmgr exits with status 1.
+
+Options:
+  --help          Show this help and exit
+  --list          List tmux session names, one per line, and exit
+  --version       Show version information and exit
+
+Examples:
+  tmgr                Open the interactive session list
+  tmgr dev            Attach to (or switch to) the session named dev
+  tmgr --list         Print the available session names
+
+Short options are not supported; use the long options listed above.
+`
+
+// parseArgs interprets the command-line arguments. It accepts at most one
+// argument: one of the long options or a session name. Any other argument
+// starting with '-' is rejected, so no short options are recognized.
+func parseArgs(args []string) (cliArgs, error) {
+	if len(args) == 0 {
+		return cliArgs{action: actionTUI}, nil
 	}
-	if len(os.Args) > 2 {
-		fmt.Fprintln(os.Stderr, "usage: tmgr [session-name]")
-		os.Exit(2)
+	if len(args) > 1 {
+		return cliArgs{}, fmt.Errorf("too many arguments")
 	}
 
-	sessions, err := getSessions()
+	arg := args[0]
+	switch arg {
+	case "--help":
+		return cliArgs{action: actionHelp}, nil
+	case "--list":
+		return cliArgs{action: actionList}, nil
+	case "--version":
+		return cliArgs{action: actionVersion}, nil
+	}
+	if strings.HasPrefix(arg, "-") {
+		return cliArgs{}, fmt.Errorf("unknown option %q", arg)
+	}
+	return cliArgs{action: actionAttach, session: arg}, nil
+}
+
+// run executes the command line described by args and returns the process exit
+// code: 0 on success, 1 on runtime errors, 2 on usage errors.
+func run(args []string, stdout, stderr io.Writer) int {
+	opts, err := parseArgs(args)
 	if err != nil {
-		fmt.Println(errorStyle.Render(fmt.Sprintf("Error: %v", err)))
-		os.Exit(1)
+		fmt.Fprintf(stderr, "tmgr: %v\n\n%s\n", err, usageLine)
+		return 2
 	}
 
-	// With a session name argument, activate it directly without showing the TUI.
-	if len(os.Args) > 1 {
-		name := os.Args[1]
-		if _, ok := findSession(sessions, name); !ok {
-			fmt.Print(formatSessionList(sessions))
-			os.Exit(1)
+	switch opts.action {
+	case actionHelp:
+		fmt.Fprint(stdout, helpText)
+		return 0
+	case actionVersion:
+		fmt.Fprintf(stdout, "tmgr %s\n", version)
+		return 0
+	}
+
+	sessions, err := getSessionsFn()
+	if err != nil {
+		fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
+		return 1
+	}
+
+	switch opts.action {
+	case actionList:
+		fmt.Fprint(stdout, formatSessionList(sessions))
+		return 0
+	case actionAttach:
+		if _, ok := findSession(sessions, opts.session); !ok {
+			fmt.Fprint(stdout, formatSessionList(sessions))
+			return 1
 		}
-		if err := activateSession(name); err != nil {
-			fmt.Println(errorStyle.Render(fmt.Sprintf("Error: %v", err)))
-			os.Exit(1)
+		if err := activateSession(opts.session); err != nil {
+			fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
+			return 1
 		}
-		return
+		return 0
 	}
 
 	p := tea.NewProgram(initialModel(sessions))
 	m, err := p.Run()
 	if err != nil {
-		fmt.Println(errorStyle.Render(fmt.Sprintf("Error: %v", err)))
-		os.Exit(1)
+		fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
+		return 1
 	}
 
 	// Activate the selected session, if any. Outside tmux this process is
 	// replaced by tmux on success, so attach errors are the only return; inside
 	// tmux the existing client is switched and failures are reported here.
 	if err := activateSelected(m); err != nil {
-		fmt.Println(errorStyle.Render(fmt.Sprintf("Error: %v", err)))
-		os.Exit(1)
+		fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
+		return 1
 	}
+	return 0
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
