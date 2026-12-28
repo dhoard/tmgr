@@ -1685,7 +1685,13 @@ func TestTerminalRenameAttachSwitchIntegration(t *testing.T) {
 	term.paste("z.app")
 	term.waitScreen("Rename session to: z.app")
 	term.send("Enter")
-	term.waitScreen("> z.app")
+	term.waitScreen("> z")
+	// Older tmux versions store "z.app" as "z_app".
+	stored, ok := tmux("display-message", "-p", "-t", ids["alpha"]+":", "#{session_name}")
+	if !ok || (stored != "z.app" && stored != "z_app") {
+		t.Fatalf("session name after rename = %q, want z.app or z_app", stored)
+	}
+	term.waitScreen("> " + stored)
 	term.send("Enter")
 	waitClient(t, tmux, ids["alpha"])
 
