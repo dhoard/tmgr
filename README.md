@@ -44,7 +44,7 @@ alphabetical order and exits with a non-zero status.
 `--attach <name>` (or `--attach=<name>`) attaches to the named session,
 creating it as a detached session first when it does not exist. When tmgr runs
 inside tmux, the current client is switched to it instead of nesting. The name
-is normalized the way tmux stores session names (`:` and `.` become `_`). A
+is passed to tmux as given; older tmux versions store `:` and `.` as `_`. A
 session created by `--attach` is kept if activation fails.
 
 `--list` prints the session names in alphabetical order, one per line, and

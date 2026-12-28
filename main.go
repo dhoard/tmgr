@@ -15,6 +15,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -32,8 +33,12 @@ import (
 // version is set via ldflags at build time
 var version = "dev"
 
-// Session represents a tmux session
+// Session represents a tmux session. ID is tmux's session ID (e.g. "$3"), which
+// is stable across renames. Commands must target the ID, never the name: tmux
+// resolves names by prefix and pattern and treats '.' and ':' as separators, so
+// a name can resolve to a different session.
 type Session struct {
+	ID       string
 	Name     string
 	Windows  int
 	Attached bool
@@ -111,6 +116,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		// Handle rename mode
 		if m.renaming {
+			if text := typedText(msg); text != "" {
+				m.newName += text
+				return m, nil
+			}
 			switch msg.String() {
 			case "ctrl+c":
 				m.quitting = true
@@ -123,19 +132,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			case "enter":
 				if m.newName != "" && m.newName != m.sessions[m.cursor].Name {
-					err := renameSessionFn(m.sessions[m.cursor].Name, m.newName)
+					target := m.sessions[m.cursor]
+					err := renameSessionFn(target, m.newName)
 					if err != nil {
 						m.createErr = err.Error()
 					} else {
 						m.createErr = ""
 						m.sessions[m.cursor].Name = m.newName
-						// tmux may adjust the name (e.g. ':' and '.' become '_'),
-						// so reload the sessions to show the name it actually used.
+						// tmux may adjust the name and the list order changes, so
+						// reload the sessions and follow the renamed one by ID.
 						if sessions, err := getSessionsFn(); err == nil {
 							m.sessions = sessions
-							want := tmuxSessionName(m.newName)
 							for i, session := range sessions {
-								if session.Name == want {
+								if session.ID == target.ID {
 									m.cursor = i
 									break
 								}
@@ -156,17 +165,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "backspace":
 				m.newName = trimLastRune(m.newName)
 				return m, nil
-
-			default:
-				if s := msg.String(); isTypedRune(s) {
-					m.newName += s
-				}
-				return m, nil
 			}
+			return m, nil
 		}
 
 		// Handle create mode
 		if m.creating {
+			if text := typedText(msg); text != "" {
+				m.newSessionName += text
+				return m, nil
+			}
 			switch msg.String() {
 			case "ctrl+c":
 				m.quitting = true
@@ -184,7 +192,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				name := m.newSessionName
 				m.creating = false
 				m.newSessionName = ""
-				if err := createSessionFn(name); err != nil {
+				id, err := createSessionFn(name)
+				if err != nil {
 					m.createErr = err.Error()
 					return m, nil
 				}
@@ -196,7 +205,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.createErr = ""
 				m.sessions = sessions
 				for i, session := range sessions {
-					if session.Name == name {
+					if session.ID == id {
 						m.cursor = i
 						break
 					}
@@ -206,13 +215,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "backspace":
 				m.newSessionName = trimLastRune(m.newSessionName)
 				return m, nil
-
-			default:
-				if s := msg.String(); isTypedRune(s) {
-					m.newSessionName += s
-				}
-				return m, nil
 			}
+			return m, nil
 		}
 
 		// Normal mode
@@ -340,23 +344,19 @@ func (m model) View() string {
 	return s.String()
 }
 
-// createSession creates a detached tmux session
-func createSession(name string) error {
-	cmd := exec.Command("tmux", "new-session", "-d", "-s", name)
-	output, err := cmd.CombinedOutput()
+// createSession creates a detached tmux session and returns its session ID
+func createSession(name string) (string, error) {
+	cmd := exec.Command("tmux", "new-session", "-d", "-P", "-F", "#{session_id}", "-s", name)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if err != nil {
-		if msg := strings.TrimSpace(string(output)); msg != "" {
-			return fmt.Errorf("%s: %w", msg, err)
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return "", fmt.Errorf("%s: %w", msg, err)
 		}
-		return fmt.Errorf("failed to create session: %w", err)
+		return "", fmt.Errorf("failed to create session: %w", err)
 	}
-	return nil
-}
-
-// tmuxSessionName returns the name tmux stores for a requested session name:
-// it replaces ':' and '.' with '_'.
-func tmuxSessionName(name string) string {
-	return strings.NewReplacer(":", "_", ".", "_").Replace(name)
+	return strings.TrimSpace(string(output)), nil
 }
 
 // trimLastRune removes the final rune from s, returning "" for an empty string.
@@ -368,16 +368,35 @@ func trimLastRune(s string) string {
 	return s[:len(s)-size]
 }
 
-// isTypedRune reports whether a key message string is a single typed rune.
-func isTypedRune(s string) bool {
-	return utf8.RuneCountInString(s) == 1
+// typedText returns the text a key message adds to an input field, or "" for
+// any other key. Pasted text arrives as a single message with several runes, so
+// this must be checked before matching key names: a pasted "esc" is not Esc.
+func typedText(msg tea.KeyMsg) string {
+	if msg.Alt || (msg.Type != tea.KeyRunes && msg.Type != tea.KeySpace) {
+		return ""
+	}
+	return string(msg.Runes)
 }
 
-// renameSession renames a tmux session
-func renameSession(oldName, newName string) error {
-	cmd := exec.Command("tmux", "rename-session", "-t", oldName, newName)
+// checkSessionExists returns an error naming the session if tmux no longer has
+// it. tmux's own errors would show the session ID, which users never see.
+func checkSessionExists(session Session) error {
+	err := exec.Command("tmux", "has-session", "-t", session.ID).Run()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return fmt.Errorf("session %q no longer exists", session.Name)
+	}
+	return nil
+}
+
+// renameSession renames the given tmux session
+func renameSession(session Session, newName string) error {
+	cmd := exec.Command("tmux", "rename-session", "-t", session.ID, newName)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if goneErr := checkSessionExists(session); goneErr != nil {
+			return goneErr
+		}
 		if msg := strings.TrimSpace(string(output)); msg != "" {
 			return fmt.Errorf("%s: %w", msg, err)
 		}
@@ -388,7 +407,8 @@ func renameSession(oldName, newName string) error {
 
 // getSessions retrieves tmux sessions
 func getSessions() ([]Session, error) {
-	cmd := exec.Command("tmux", "list-sessions", "-F", "#{session_name}:#{session_windows}:#{session_attached}")
+	// The name comes last because it may itself contain ':'.
+	cmd := exec.Command("tmux", "list-sessions", "-F", "#{session_id}:#{session_windows}:#{session_attached}:#{session_name}")
 	output, err := cmd.Output()
 	if err != nil {
 		// tmux exits with status 1 if no sessions exist
@@ -398,24 +418,25 @@ func getSessions() ([]Session, error) {
 		return nil, fmt.Errorf("failed to run tmux: %w", err)
 	}
 
-	lines := strings.TrimSpace(string(output))
+	// Trim only newlines: session names may start or end with spaces.
+	lines := strings.Trim(string(output), "\n")
 	if lines == "" {
 		return []Session{}, nil
 	}
 
 	sessions := make([]Session, 0, 8)
 	for _, line := range strings.Split(lines, "\n") {
-		parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
-		if len(parts) != 3 {
+		parts := strings.SplitN(line, ":", 4)
+		if len(parts) != 4 {
 			continue
 		}
 
-		name := parts[0]
 		windows, _ := strconv.Atoi(parts[1])
 		attached := parts[2] == "1"
 
 		sessions = append(sessions, Session{
-			Name:     name,
+			ID:       parts[0],
+			Name:     parts[3],
 			Windows:  windows,
 			Attached: attached,
 		})
@@ -448,46 +469,53 @@ func tmuxBinary() (string, error) {
 }
 
 // attachSession replaces the current process with tmux attach-session for
-// the named session. It returns only if the exec fails.
-func attachSession(name string) error {
+// the given session. It returns only if the session is gone or the exec fails.
+func attachSession(session Session) error {
 	binary, err := tmuxBinary()
 	if err != nil {
 		return err
 	}
+	// Check first: after the exec, tmgr can no longer report the error itself.
+	if err := checkSessionExists(session); err != nil {
+		return err
+	}
 
-	if err := syscall.Exec(binary, []string{"tmux", "attach-session", "-t", name}, os.Environ()); err != nil {
-		return fmt.Errorf("attach to session %q: %w", name, err)
+	if err := syscall.Exec(binary, []string{"tmux", "attach-session", "-t", session.ID}, os.Environ()); err != nil {
+		return fmt.Errorf("attach to session %q: %w", session.Name, err)
 	}
 	return nil // unreachable: syscall.Exec replaces the process on success
 }
 
-// switchClient points the current tmux client at the named session. Unlike
+// switchClient points the current tmux client at the given session. Unlike
 // attachSession it does not replace the process, so it can report failure.
-func switchClient(name string) error {
+func switchClient(session Session) error {
 	binary, err := tmuxBinary()
 	if err != nil {
 		return err
 	}
 
-	cmd := exec.Command(binary, "switch-client", "-t", name)
+	cmd := exec.Command(binary, "switch-client", "-t", session.ID)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if goneErr := checkSessionExists(session); goneErr != nil {
+			return goneErr
+		}
 		if msg := strings.TrimSpace(string(output)); msg != "" {
 			return fmt.Errorf("%s: %w", msg, err)
 		}
-		return fmt.Errorf("failed to switch to session %q: %w", name, err)
+		return fmt.Errorf("failed to switch to session %q: %w", session.Name, err)
 	}
 	return nil
 }
 
-// activateSession activates the named session using the action that is valid
+// activateSession activates the given session using the action that is valid
 // in the current context: attach outside tmux, switch the existing client
 // inside tmux.
-func activateSession(name string) error {
+func activateSession(session Session) error {
 	if detectInsideTmux() {
-		return switchClientFn(name)
+		return switchClientFn(session)
 	}
-	return attachSessionFn(name)
+	return attachSessionFn(session)
 }
 
 // activateSelected activates the selected session, if any. It returns nil
@@ -497,7 +525,7 @@ func activateSelected(m tea.Model) error {
 	if !ok || finalModel.selected == nil {
 		return nil
 	}
-	return activateSession(finalModel.selected.Name)
+	return activateSession(*finalModel.selected)
 }
 
 // findSession returns the session with the exact given name, if present.
@@ -668,11 +696,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, formatSessionList(sessions))
 		return 0
 	case actionAttach:
-		if _, ok := findSession(sessions, opts.session); !ok {
+		session, ok := findSession(sessions, opts.session)
+		if !ok {
 			fmt.Fprint(stdout, formatSessionList(sessions))
 			return 1
 		}
-		return activateAndReport(opts.session, stdout)
+		return activateAndReport(session, stdout)
 	case actionAttachOrCreate:
 		return attachOrCreate(opts.session, sessions, stdout)
 	}
@@ -694,10 +723,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// activateAndReport activates the named session and reports any failure,
+// activateAndReport activates the given session and reports any failure,
 // returning the process exit code.
-func activateAndReport(name string, stdout io.Writer) int {
-	if err := activateSession(name); err != nil {
+func activateAndReport(session Session, stdout io.Writer) int {
+	if err := activateSession(session); err != nil {
 		fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
 		return 1
 	}
@@ -705,29 +734,38 @@ func activateAndReport(name string, stdout io.Writer) int {
 }
 
 // attachOrCreate activates the named session, creating it detached first when
-// it does not exist. The name is normalized with tmuxSessionName so the
-// lookup, create, and activation all use the name tmux stores. If creation
-// fails but the session exists when re-listed (a concurrent creator won the
-// race), activation still proceeds. A session created here is kept even if
-// activation fails.
+// it does not exist. A session created here is kept even if activation fails.
 func attachOrCreate(name string, sessions []Session, stdout io.Writer) int {
-	target := tmuxSessionName(name)
-
-	if _, ok := findSession(sessions, target); !ok {
-		if err := createSessionFn(target); err != nil {
-			refreshed, getErr := getSessionsFn()
-			if getErr != nil {
-				fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
-				return 1
-			}
-			if _, ok := findSession(refreshed, target); !ok {
-				fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
-				return 1
-			}
+	session, ok := findSession(sessions, name)
+	if !ok {
+		// Pass the name as given: whether ':' and '.' are kept depends on the
+		// tmux version, and the returned ID is valid either way.
+		id, err := createSessionFn(name)
+		if err == nil {
+			session = Session{ID: id, Name: name}
+		} else if session, ok = findDuplicate(name, err); !ok {
+			fmt.Fprintln(stdout, errorStyle.Render(fmt.Sprintf("Error: %v", err)))
+			return 1
 		}
 	}
+	return activateAndReport(session, stdout)
+}
 
-	return activateAndReport(target, stdout)
+// findDuplicate returns the existing session that made creating name fail with
+// createErr. The session was either created concurrently, or is stored under
+// another name: older tmux versions replace ':' and '.' with '_'.
+func findDuplicate(name string, createErr error) (Session, bool) {
+	if !strings.Contains(createErr.Error(), "duplicate session") {
+		return Session{}, false
+	}
+	sessions, err := getSessionsFn()
+	if err != nil {
+		return Session{}, false
+	}
+	if session, ok := findSession(sessions, name); ok {
+		return session, true
+	}
+	return findSession(sessions, strings.NewReplacer(":", "_", ".", "_").Replace(name))
 }
 
 func main() {

@@ -30,6 +30,13 @@ import (
 // TestMain makes the suite environment-agnostic: a developer running the tests
 // from inside a tmux pane must get the same results as one running outside.
 func TestMain(m *testing.M) {
+	// Terminal tests re-run this test binary as tmgr itself.
+	if os.Getenv("TMGR_TEST_RUN_MAIN") == "1" {
+		os.Unsetenv("TMGR_TEST_RUN_MAIN")
+		main()
+		return
+	}
+
 	original, hadTMUX := os.LookupEnv("TMUX")
 	os.Unsetenv("TMUX")
 	code := m.Run()
@@ -77,7 +84,8 @@ func pressKey(m model, key string) tea.Model {
 func stubCreateFlow(t *testing.T, createErr error, refreshed []Session, refreshErr error) {
 	t.Helper()
 	oldCreate, oldGet := createSessionFn, getSessionsFn
-	createSessionFn = func(string) error { return createErr }
+	// "$1" is the ID of the created session in the refreshed lists.
+	createSessionFn = func(string) (string, error) { return "$1", createErr }
 	getSessionsFn = func() ([]Session, error) { return refreshed, refreshErr }
 	t.Cleanup(func() { createSessionFn, getSessionsFn = oldCreate, oldGet })
 }
@@ -136,7 +144,7 @@ func TestCreateCancel(t *testing.T) {
 func TestCreateEmptyNameIsNoop(t *testing.T) {
 	called := false
 	oldCreate := createSessionFn
-	createSessionFn = func(string) error { called = true; return nil }
+	createSessionFn = func(string) (string, error) { called = true; return "", nil }
 	t.Cleanup(func() { createSessionFn = oldCreate })
 
 	m := initialModel(nil)
@@ -152,7 +160,7 @@ func TestCreateEmptyNameIsNoop(t *testing.T) {
 }
 
 func TestCreateSuccessRefreshesAndSelects(t *testing.T) {
-	stubCreateFlow(t, nil, []Session{{Name: "aaa"}, {Name: "work"}}, nil)
+	stubCreateFlow(t, nil, []Session{{ID: "$0", Name: "aaa"}, {ID: "$1", Name: "work"}}, nil)
 
 	m := initialModel([]Session{{Name: "aaa"}})
 	m, _ = pressKey(m, "n").(model)
@@ -214,7 +222,7 @@ func TestCreateSessionIntegration(t *testing.T) {
 	}
 
 	name := fmt.Sprintf("tmgr-test-%d", time.Now().UnixNano())
-	if err := createSession(name); err != nil {
+	if _, err := createSession(name); err != nil {
 		t.Skipf("tmux environment unavailable: %v", err)
 	}
 	t.Cleanup(func() {
@@ -237,7 +245,7 @@ func TestCreateSessionIntegration(t *testing.T) {
 	}
 
 	// Duplicate creation must fail so the UI error path is reachable
-	if err := createSession(name); err == nil {
+	if _, err := createSession(name); err == nil {
 		t.Error("expected duplicate session creation to fail")
 	}
 }
@@ -334,7 +342,7 @@ func TestDetectInsideTmux(t *testing.T) {
 
 func TestSwitchClientMissingTmuxReturnsError(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	err := switchClient("does-not-matter")
+	err := switchClient(Session{Name: "does-not-matter"})
 	if err == nil {
 		t.Fatal("expected error when tmux is not on PATH")
 	}
@@ -377,7 +385,7 @@ func TestSwitchClientNoCurrentClientIntegration(t *testing.T) {
 	// switch-client command runs and its stderr is captured without a pty.
 	t.Setenv("TMUX", fmt.Sprintf("%s,%s,%s", socketPath, serverPID, strings.TrimPrefix(sessionID, "$")))
 
-	err = switchClient("keep")
+	err = switchClient(Session{ID: sessionID, Name: "keep"})
 	if err == nil {
 		t.Fatal("expected switch to fail without an attached client")
 	}
@@ -388,7 +396,7 @@ func TestSwitchClientNoCurrentClientIntegration(t *testing.T) {
 
 func TestAttachSessionMissingTmuxReturnsError(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // ensure tmux is not resolvable
-	err := attachSession("does-not-matter")
+	err := attachSession(Session{Name: "does-not-matter"})
 	if err == nil {
 		t.Fatal("expected error when tmux is not on PATH")
 	}
@@ -397,22 +405,23 @@ func TestAttachSessionMissingTmuxReturnsError(t *testing.T) {
 	}
 }
 
-// stubActivation replaces both activation actions and records which was used.
+// stubActivation replaces both activation actions and records the IDs of the
+// sessions each was used for.
 func stubActivation(t *testing.T, attachErr, switchErr error) (attached, switched *[]string) {
 	t.Helper()
 	oldAttach, oldSwitch := attachSessionFn, switchClientFn
-	attachNames := []string{}
-	switchNames := []string{}
-	attachSessionFn = func(name string) error {
-		attachNames = append(attachNames, name)
+	attachIDs := []string{}
+	switchIDs := []string{}
+	attachSessionFn = func(session Session) error {
+		attachIDs = append(attachIDs, session.ID)
 		return attachErr
 	}
-	switchClientFn = func(name string) error {
-		switchNames = append(switchNames, name)
+	switchClientFn = func(session Session) error {
+		switchIDs = append(switchIDs, session.ID)
 		return switchErr
 	}
 	t.Cleanup(func() { attachSessionFn, switchClientFn = oldAttach, oldSwitch })
-	return &attachNames, &switchNames
+	return &attachIDs, &switchIDs
 }
 
 func TestActivateSelectedNoSelection(t *testing.T) {
@@ -444,14 +453,14 @@ func TestActivateSelectedOutsideCallsAttach(t *testing.T) {
 	sentinel := errors.New("boom")
 	attached, switched := stubActivation(t, sentinel, nil)
 
-	m := initialModel([]Session{{Name: "dev"}})
+	m := initialModel([]Session{{ID: "$7", Name: "dev"}})
 	m.selected = &m.sessions[0]
 
 	if err := activateSelected(m); err != sentinel {
 		t.Fatalf("expected sentinel error, got: %v", err)
 	}
-	if len(*attached) != 1 || (*attached)[0] != "dev" {
-		t.Errorf("expected attach for %q, got %v", "dev", *attached)
+	if len(*attached) != 1 || (*attached)[0] != "$7" {
+		t.Errorf("expected attach for %q, got %v", "$7", *attached)
 	}
 	if len(*switched) != 0 {
 		t.Errorf("switch must not be called outside tmux, got %v", *switched)
@@ -462,14 +471,14 @@ func TestActivateSelectedInsideCallsSwitch(t *testing.T) {
 	setInsideTmux(t, true)
 	attached, switched := stubActivation(t, nil, nil)
 
-	m := initialModel([]Session{{Name: "dev"}})
+	m := initialModel([]Session{{ID: "$7", Name: "dev"}})
 	m.selected = &m.sessions[0]
 
 	if err := activateSelected(m); err != nil {
 		t.Fatalf("expected nil, got: %v", err)
 	}
-	if len(*switched) != 1 || (*switched)[0] != "dev" {
-		t.Errorf("expected switch to %q, got %v", "dev", *switched)
+	if len(*switched) != 1 || (*switched)[0] != "$7" {
+		t.Errorf("expected switch to %q, got %v", "$7", *switched)
 	}
 	if len(*attached) != 0 {
 		t.Errorf("attach must never be called inside tmux (nested session), got %v", *attached)
@@ -481,7 +490,7 @@ func TestActivateSelectedInsideSwitchErrorPropagates(t *testing.T) {
 	sentinel := errors.New("no current client")
 	attached, switched := stubActivation(t, nil, sentinel)
 
-	m := initialModel([]Session{{Name: "dev"}})
+	m := initialModel([]Session{{ID: "$7", Name: "dev"}})
 	m.selected = &m.sessions[0]
 
 	if err := activateSelected(m); err != sentinel {
@@ -529,11 +538,11 @@ func TestActivateSessionOutsideCallsAttach(t *testing.T) {
 	sentinel := errors.New("boom")
 	attached, switched := stubActivation(t, sentinel, nil)
 
-	if err := activateSession("dev"); err != sentinel {
+	if err := activateSession(Session{ID: "$7", Name: "dev"}); err != sentinel {
 		t.Fatalf("expected sentinel error, got: %v", err)
 	}
-	if len(*attached) != 1 || (*attached)[0] != "dev" {
-		t.Errorf("expected attach for %q, got %v", "dev", *attached)
+	if len(*attached) != 1 || (*attached)[0] != "$7" {
+		t.Errorf("expected attach for %q, got %v", "$7", *attached)
 	}
 	if len(*switched) != 0 {
 		t.Errorf("switch must not be called outside tmux, got %v", *switched)
@@ -544,11 +553,11 @@ func TestActivateSessionInsideCallsSwitch(t *testing.T) {
 	setInsideTmux(t, true)
 	attached, switched := stubActivation(t, nil, nil)
 
-	if err := activateSession("dev"); err != nil {
+	if err := activateSession(Session{ID: "$7", Name: "dev"}); err != nil {
 		t.Fatalf("expected nil, got: %v", err)
 	}
-	if len(*switched) != 1 || (*switched)[0] != "dev" {
-		t.Errorf("expected switch to %q, got %v", "dev", *switched)
+	if len(*switched) != 1 || (*switched)[0] != "$7" {
+		t.Errorf("expected switch to %q, got %v", "$7", *switched)
 	}
 	if len(*attached) != 0 {
 		t.Errorf("attach must not be called inside tmux, got %v", *attached)
@@ -561,8 +570,8 @@ func stubRenameFlow(t *testing.T, renameErr error, refreshed []Session, refreshE
 	t.Helper()
 	oldRename, oldGet := renameSessionFn, getSessionsFn
 	var calls []string
-	renameSessionFn = func(oldName, newName string) error {
-		calls = append(calls, oldName+"->"+newName)
+	renameSessionFn = func(session Session, newName string) error {
+		calls = append(calls, session.ID+"->"+newName)
 		return renameErr
 	}
 	getSessionsFn = func() ([]Session, error) { return refreshed, refreshErr }
@@ -571,7 +580,7 @@ func stubRenameFlow(t *testing.T, renameErr error, refreshed []Session, refreshE
 }
 
 func TestRenamePrefillsExistingName(t *testing.T) {
-	m := initialModel([]Session{{Name: "alpha"}, {Name: "beta"}})
+	m := initialModel([]Session{{ID: "$0", Name: "alpha"}, {ID: "$1", Name: "beta"}})
 	m.cursor = 1
 
 	m2, ok := pressKey(m, "r").(model)
@@ -657,9 +666,9 @@ func TestRenameUnchangedNameIsNoop(t *testing.T) {
 }
 
 func TestRenameSuccessRefreshesAndSelects(t *testing.T) {
-	calls := stubRenameFlow(t, nil, []Session{{Name: "alpha"}, {Name: "gamma"}}, nil)
+	calls := stubRenameFlow(t, nil, []Session{{ID: "$0", Name: "alpha"}, {ID: "$1", Name: "gamma"}}, nil)
 
-	m := initialModel([]Session{{Name: "alpha"}, {Name: "beta"}})
+	m := initialModel([]Session{{ID: "$0", Name: "alpha"}, {ID: "$1", Name: "beta"}})
 	m.cursor = 1
 	m, _ = pressKey(m, "r").(model)
 	for i := 0; i < 4; i++ {
@@ -670,8 +679,8 @@ func TestRenameSuccessRefreshesAndSelects(t *testing.T) {
 	}
 	m2, _ := pressKey(m, "enter").(model)
 
-	if len(*calls) != 1 || (*calls)[0] != "beta->gamma" {
-		t.Fatalf("expected rename beta->gamma, got %v", *calls)
+	if len(*calls) != 1 || (*calls)[0] != "$1->gamma" {
+		t.Fatalf("expected rename $1->gamma, got %v", *calls)
 	}
 	if m2.renaming || m2.newName != "" {
 		t.Errorf("expected rename mode cleared, got renaming=%v name=%q", m2.renaming, m2.newName)
@@ -688,16 +697,16 @@ func TestRenameSuccessRefreshesAndSelects(t *testing.T) {
 }
 
 func TestRenameNormalizedTargetMovesCursor(t *testing.T) {
-	calls := stubRenameFlow(t, nil, []Session{{Name: "alpha"}, {Name: "a_b"}}, nil)
+	calls := stubRenameFlow(t, nil, []Session{{ID: "$1", Name: "a0"}, {ID: "$0", Name: "a_b"}}, nil)
 
-	m := initialModel([]Session{{Name: "alpha"}, {Name: "beta"}})
+	m := initialModel([]Session{{ID: "$0", Name: "alpha"}, {ID: "$1", Name: "beta"}})
 	m.cursor = 0
 	m, _ = pressKey(m, "r").(model)
 	m.newName = "a:b"
 	m2, _ := pressKey(m, "enter").(model)
 
-	if len(*calls) != 1 || (*calls)[0] != "alpha->a:b" {
-		t.Fatalf("expected rename alpha->a:b, got %v", *calls)
+	if len(*calls) != 1 || (*calls)[0] != "$0->a:b" {
+		t.Fatalf("expected rename $0->a:b, got %v", *calls)
 	}
 	if m2.cursor != 1 {
 		t.Errorf("expected cursor on tmux-normalized name a_b (1), got %d", m2.cursor)
@@ -707,14 +716,14 @@ func TestRenameNormalizedTargetMovesCursor(t *testing.T) {
 func TestRenameFailureShowsInlineError(t *testing.T) {
 	calls := stubRenameFlow(t, errors.New("duplicate session: alpha: exit status 1"), nil, nil)
 
-	m := initialModel([]Session{{Name: "alpha"}, {Name: "beta"}})
+	m := initialModel([]Session{{ID: "$0", Name: "alpha"}, {ID: "$1", Name: "beta"}})
 	m.cursor = 1
 	m, _ = pressKey(m, "r").(model)
 	m.newName = "alpha"
 	m2, _ := pressKey(m, "enter").(model)
 
-	if len(*calls) != 1 || (*calls)[0] != "beta->alpha" {
-		t.Fatalf("expected rename beta->alpha, got %v", *calls)
+	if len(*calls) != 1 || (*calls)[0] != "$1->alpha" {
+		t.Fatalf("expected rename $1->alpha, got %v", *calls)
 	}
 	if m2.renaming {
 		t.Error("expected return to list mode on failure")
@@ -748,21 +757,22 @@ func TestRenameSessionIntegration(t *testing.T) {
 	oldName := "tmgr-test-" + suffix
 	newName := "tmgr-test-renamed-" + suffix
 	otherName := "tmgr-test-other-" + suffix
-	if err := createSession(oldName); err != nil {
+	id, err := createSession(oldName)
+	if err != nil {
 		t.Skipf("tmux environment unavailable: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = exec.Command("tmux", "kill-session", "-t", newName).Run()
 		_ = exec.Command("tmux", "kill-session", "-t", oldName).Run()
 	})
-	if err := createSession(otherName); err != nil {
+	if _, err := createSession(otherName); err != nil {
 		t.Skipf("tmux environment unavailable: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = exec.Command("tmux", "kill-session", "-t", otherName).Run()
 	})
 
-	if err := renameSession(oldName, newName); err != nil {
+	if err := renameSession(Session{ID: id, Name: oldName}, newName); err != nil {
 		t.Fatalf("renameSession: %v", err)
 	}
 	sessions, err := getSessions()
@@ -778,7 +788,7 @@ func TestRenameSessionIntegration(t *testing.T) {
 
 	// Renaming onto an existing session name must fail so the UI error path
 	// is reachable.
-	if err := renameSession(newName, otherName); err == nil {
+	if err := renameSession(Session{ID: id, Name: newName}, otherName); err == nil {
 		t.Error("expected duplicate session rename to fail")
 	} else if !strings.Contains(err.Error(), "duplicate session") {
 		t.Errorf("expected 'duplicate session' in error, got: %v", err)
@@ -798,14 +808,20 @@ func stubGetSessions(t *testing.T, sessions []Session, err error) *int {
 	return &calls
 }
 
+// createdID is the ID stubCreateSession reports for a created session.
+const createdID = "$9"
+
 // stubCreateSession replaces session creation and records the requested names.
 func stubCreateSession(t *testing.T, createErr error) *[]string {
 	t.Helper()
 	old := createSessionFn
 	var names []string
-	createSessionFn = func(name string) error {
+	createSessionFn = func(name string) (string, error) {
 		names = append(names, name)
-		return createErr
+		if createErr != nil {
+			return "", createErr
+		}
+		return createdID, nil
 	}
 	t.Cleanup(func() { createSessionFn = old })
 	return &names
@@ -1018,7 +1034,7 @@ func TestRunTooManyArgs(t *testing.T) {
 
 func TestRunAttach(t *testing.T) {
 	setInsideTmux(t, false)
-	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	stubGetSessions(t, []Session{{ID: "$7", Name: "dev"}}, nil)
 	attached, switched := stubActivation(t, nil, nil)
 
 	code, stdout, stderr := runCLI(t, "dev")
@@ -1028,8 +1044,8 @@ func TestRunAttach(t *testing.T) {
 	if stdout != "" || stderr != "" {
 		t.Errorf("expected no output, got stdout=%q stderr=%q", stdout, stderr)
 	}
-	if len(*attached) != 1 || (*attached)[0] != "dev" {
-		t.Errorf("expected attach for dev, got %v", *attached)
+	if len(*attached) != 1 || (*attached)[0] != "$7" {
+		t.Errorf("expected attach for $7, got %v", *attached)
 	}
 	if len(*switched) != 0 {
 		t.Errorf("switch must not be called outside tmux, got %v", *switched)
@@ -1038,15 +1054,15 @@ func TestRunAttach(t *testing.T) {
 
 func TestRunAttachInsideTmuxSwitches(t *testing.T) {
 	setInsideTmux(t, true)
-	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	stubGetSessions(t, []Session{{ID: "$7", Name: "dev"}}, nil)
 	attached, switched := stubActivation(t, nil, nil)
 
 	code, _, _ := runCLI(t, "dev")
 	if code != 0 {
 		t.Errorf("expected exit 0, got %d", code)
 	}
-	if len(*switched) != 1 || (*switched)[0] != "dev" {
-		t.Errorf("expected switch to dev, got %v", *switched)
+	if len(*switched) != 1 || (*switched)[0] != "$7" {
+		t.Errorf("expected switch to $7, got %v", *switched)
 	}
 	if len(*attached) != 0 {
 		t.Errorf("attach must not be called inside tmux, got %v", *attached)
@@ -1088,7 +1104,7 @@ func TestRunAttachError(t *testing.T) {
 
 func TestRunAttachOrCreateExisting(t *testing.T) {
 	setInsideTmux(t, false)
-	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	stubGetSessions(t, []Session{{ID: "$7", Name: "dev"}}, nil)
 	created := stubCreateSession(t, errors.New("create must not be called"))
 	attached, switched := stubActivation(t, nil, nil)
 
@@ -1102,8 +1118,8 @@ func TestRunAttachOrCreateExisting(t *testing.T) {
 	if len(*created) != 0 {
 		t.Errorf("existing session must not be created, got %v", *created)
 	}
-	if len(*attached) != 1 || (*attached)[0] != "dev" {
-		t.Errorf("expected attach for dev, got %v", *attached)
+	if len(*attached) != 1 || (*attached)[0] != "$7" {
+		t.Errorf("expected attach for $7, got %v", *attached)
 	}
 	if len(*switched) != 0 {
 		t.Errorf("switch must not be called outside tmux, got %v", *switched)
@@ -1112,7 +1128,7 @@ func TestRunAttachOrCreateExisting(t *testing.T) {
 
 func TestRunAttachOrCreateExistingInsideTmux(t *testing.T) {
 	setInsideTmux(t, true)
-	stubGetSessions(t, []Session{{Name: "dev"}}, nil)
+	stubGetSessions(t, []Session{{ID: "$7", Name: "dev"}}, nil)
 	created := stubCreateSession(t, errors.New("create must not be called"))
 	attached, switched := stubActivation(t, nil, nil)
 
@@ -1123,8 +1139,8 @@ func TestRunAttachOrCreateExistingInsideTmux(t *testing.T) {
 	if len(*created) != 0 {
 		t.Errorf("existing session must not be created, got %v", *created)
 	}
-	if len(*switched) != 1 || (*switched)[0] != "dev" {
-		t.Errorf("expected switch to dev, got %v", *switched)
+	if len(*switched) != 1 || (*switched)[0] != "$7" {
+		t.Errorf("expected switch to $7, got %v", *switched)
 	}
 	if len(*attached) != 0 {
 		t.Errorf("attach must not be called inside tmux, got %v", *attached)
@@ -1147,8 +1163,8 @@ func TestRunAttachOrCreateCreates(t *testing.T) {
 	if len(*created) != 1 || (*created)[0] != "dev" {
 		t.Errorf("expected create for dev, got %v", *created)
 	}
-	if len(*attached) != 1 || (*attached)[0] != "dev" {
-		t.Errorf("expected attach for dev, got %v", *attached)
+	if len(*attached) != 1 || (*attached)[0] != createdID {
+		t.Errorf("expected attach for %s, got %v", createdID, *attached)
 	}
 }
 
@@ -1165,14 +1181,15 @@ func TestRunAttachOrCreateCreatesAndSwitchesInsideTmux(t *testing.T) {
 	if len(*created) != 1 || (*created)[0] != "dev" {
 		t.Errorf("expected create for dev, got %v", *created)
 	}
-	if len(*switched) != 1 || (*switched)[0] != "dev" {
-		t.Errorf("expected switch to dev, got %v", *switched)
+	if len(*switched) != 1 || (*switched)[0] != createdID {
+		t.Errorf("expected switch to %s, got %v", createdID, *switched)
 	}
 }
 
-func TestRunAttachOrCreateNormalizesName(t *testing.T) {
+// The name goes to tmux unchanged; the returned ID is what gets activated.
+func TestRunAttachOrCreatePassesNameUnchanged(t *testing.T) {
 	setInsideTmux(t, false)
-	stubGetSessions(t, nil, nil)
+	stubGetSessions(t, []Session{{ID: "$3", Name: "a_b_c"}}, nil)
 	created := stubCreateSession(t, nil)
 	attached, _ := stubActivation(t, nil, nil)
 
@@ -1180,29 +1197,43 @@ func TestRunAttachOrCreateNormalizesName(t *testing.T) {
 	if code != 0 {
 		t.Errorf("expected exit 0, got %d", code)
 	}
-	if len(*created) != 1 || (*created)[0] != "a_b_c" {
-		t.Errorf("expected create for a_b_c, got %v", *created)
+	if len(*created) != 1 || (*created)[0] != "a.b:c" {
+		t.Errorf("expected create for a.b:c, got %v", *created)
 	}
-	if len(*attached) != 1 || (*attached)[0] != "a_b_c" {
-		t.Errorf("expected attach for a_b_c, got %v", *attached)
+	if len(*attached) != 1 || (*attached)[0] != createdID {
+		t.Errorf("expected attach for %s, got %v", createdID, *attached)
 	}
 }
 
-func TestRunAttachOrCreateExistingNormalizedName(t *testing.T) {
+// Older tmux versions store "a.b:c" as "a_b_c" and report it as a duplicate.
+func TestRunAttachOrCreateExistingUnderStoredName(t *testing.T) {
 	setInsideTmux(t, false)
-	stubGetSessions(t, []Session{{Name: "a_b_c"}}, nil)
-	created := stubCreateSession(t, errors.New("create must not be called"))
+	stubGetSessions(t, []Session{{ID: "$3", Name: "a_b_c"}}, nil)
+	stubCreateSession(t, errors.New("duplicate session: a_b_c"))
 	attached, _ := stubActivation(t, nil, nil)
 
-	code, _, _ := runCLI(t, "--attach", "a.b:c")
+	code, stdout, _ := runCLI(t, "--attach", "a.b:c")
 	if code != 0 {
-		t.Errorf("expected exit 0, got %d", code)
+		t.Errorf("expected exit 0, got %d (%q)", code, stdout)
 	}
-	if len(*created) != 0 {
-		t.Errorf("normalized existing session must not be created, got %v", *created)
+	if len(*attached) != 1 || (*attached)[0] != "$3" {
+		t.Errorf("expected attach for $3, got %v", *attached)
 	}
-	if len(*attached) != 1 || (*attached)[0] != "a_b_c" {
-		t.Errorf("expected attach for a_b_c, got %v", *attached)
+}
+
+// A failure other than a duplicate must not reach a similarly named session.
+func TestRunAttachOrCreateOtherErrorIgnoresSimilarName(t *testing.T) {
+	setInsideTmux(t, false)
+	stubGetSessions(t, []Session{{ID: "$3", Name: "a_b"}}, nil)
+	stubCreateSession(t, errors.New("create failed"))
+	attached, _ := stubActivation(t, nil, nil)
+
+	code, stdout, _ := runCLI(t, "--attach", "a.b")
+	if code != 1 || !strings.Contains(stdout, "create failed") {
+		t.Errorf("expected exit 1 with the create error, got %d %q", code, stdout)
+	}
+	if len(*attached) != 0 {
+		t.Errorf("no session must be activated, got %v", *attached)
 	}
 }
 
@@ -1236,7 +1267,7 @@ func TestRunAttachOrCreateRace(t *testing.T) {
 		if calls == 1 {
 			return nil, nil
 		}
-		return []Session{{Name: "dev"}}, nil
+		return []Session{{ID: "$7", Name: "dev"}}, nil
 	}
 	t.Cleanup(func() { getSessionsFn = oldGet })
 	stubCreateSession(t, errors.New("duplicate session: dev"))
@@ -1252,8 +1283,8 @@ func TestRunAttachOrCreateRace(t *testing.T) {
 	if calls != 2 {
 		t.Errorf("expected a second session lookup after create failure, got %d calls", calls)
 	}
-	if len(*attached) != 1 || (*attached)[0] != "dev" {
-		t.Errorf("expected attach for dev, got %v", *attached)
+	if len(*attached) != 1 || (*attached)[0] != "$7" {
+		t.Errorf("expected attach for $7, got %v", *attached)
 	}
 }
 
@@ -1315,4 +1346,422 @@ func TestRunAttachUsageErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// startPrivateTmux points every tmux command of the test at an isolated server
+// holding the given sessions, so real user sessions are never touched. It
+// returns a function that runs tmux and reports trimmed output and success.
+func startPrivateTmux(t *testing.T, names ...string) func(args ...string) (string, bool) {
+	t.Helper()
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	// t.TempDir can exceed the unix socket path length limit.
+	dir, err := os.MkdirTemp("/tmp", "tmgr-it-")
+	if err != nil {
+		t.Fatalf("create socket directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("TMUX_TMPDIR", dir)
+	setInsideTmux(t, false)
+
+	tmux := func(args ...string) (string, bool) {
+		out, err := exec.Command("tmux", args...).CombinedOutput()
+		return strings.TrimRight(string(out), "\n"), err == nil
+	}
+	t.Cleanup(func() { tmux("kill-server") })
+	for _, name := range names {
+		if out, ok := tmux("-f", "/dev/null", "new-session", "-d", "-s", name); !ok {
+			t.Skipf("tmux environment unavailable: %s", out)
+		}
+	}
+	return tmux
+}
+
+// sessionIDs returns the session IDs of the private server keyed by name.
+func sessionIDs(t *testing.T, tmux func(...string) (string, bool)) map[string]string {
+	t.Helper()
+	out, ok := tmux("list-sessions", "-F", "#{session_id} #{session_name}")
+	if !ok {
+		t.Fatalf("list-sessions: %s", out)
+	}
+	ids := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		id, name, _ := strings.Cut(line, " ")
+		ids[name] = id
+	}
+	return ids
+}
+
+// loadModel returns a model listing the live sessions with the cursor on name.
+func loadModel(t *testing.T, name string) model {
+	t.Helper()
+	sessions, err := getSessions()
+	if err != nil {
+		t.Fatalf("getSessions: %v", err)
+	}
+	m := initialModel(sessions)
+	for i, session := range sessions {
+		if session.Name == name {
+			m.cursor = i
+			return m
+		}
+	}
+	t.Fatalf("session %q not listed in %+v", name, sessions)
+	return m
+}
+
+// enterTarget presses enter in the session list and returns the ID of the
+// session tmux resolves the resulting attach target to.
+func enterTarget(t *testing.T, m model, tmux func(...string) (string, bool)) (string, bool) {
+	t.Helper()
+	attached, _ := stubActivation(t, nil, nil)
+	if err := activateSelected(pressKey(m, "enter")); err != nil {
+		t.Fatalf("activateSelected: %v", err)
+	}
+	if len(*attached) != 1 {
+		t.Fatalf("expected one attach, got %v", *attached)
+	}
+	out, ok := tmux("list-windows", "-t", (*attached)[0], "-F", "#{session_id}")
+	if !ok {
+		t.Logf("attach target %q: %s", (*attached)[0], out)
+	}
+	return out, ok
+}
+
+// Renaming re-sorts the list; enter must still attach to the renamed session,
+// whatever name tmux stored for it.
+func TestRenameThenEnterAttachesRenamedSessionIntegration(t *testing.T) {
+	for _, newName := range []string{"zapp", "z.app", "z:app", "z:1:0", "z app"} {
+		t.Run(newName, func(t *testing.T) {
+			tmux := startPrivateTmux(t, "alpha", "beta", "gamma")
+			want := sessionIDs(t, tmux)["alpha"]
+
+			m, _ := pressKey(loadModel(t, "alpha"), "r").(model)
+			m.newName = newName
+			m, _ = pressKey(m, "enter").(model)
+			if m.createErr != "" {
+				t.Fatalf("rename failed: %s", m.createErr)
+			}
+
+			if got, _ := enterTarget(t, m, tmux); got != want {
+				t.Errorf("enter after rename targets %q, want renamed session %q (highlighted %+v)", got, want, m.sessions[m.cursor])
+			}
+			if name := m.sessions[m.cursor].Name; sessionIDs(t, tmux)[name] != want {
+				t.Errorf("highlighted name %q is not the renamed session's name", name)
+			}
+		})
+	}
+}
+
+func TestCreateThenEnterAttachesCreatedSessionIntegration(t *testing.T) {
+	for _, newName := range []string{"zapp", "z.app", "z:app"} {
+		t.Run(newName, func(t *testing.T) {
+			tmux := startPrivateTmux(t, "alpha", "beta")
+			before := sessionIDs(t, tmux)
+
+			m, _ := pressKey(loadModel(t, "alpha"), "n").(model)
+			m.newSessionName = newName
+			m, _ = pressKey(m, "enter").(model)
+			if m.createErr != "" {
+				t.Fatalf("create failed: %s", m.createErr)
+			}
+
+			got, ok := enterTarget(t, m, tmux)
+			if !ok || got == before["alpha"] || got == before["beta"] {
+				t.Errorf("enter after create targets %q, want the created session (highlighted %+v)", got, m.sessions[m.cursor])
+			}
+		})
+	}
+}
+
+// The list is a snapshot: a session renamed elsewhere must still be the one
+// attached, not another session whose name starts with the old name.
+func TestEnterAfterExternalRenameIntegration(t *testing.T) {
+	tmux := startPrivateTmux(t, "dev", "dev-api")
+	want := sessionIDs(t, tmux)["dev"]
+	m := loadModel(t, "dev")
+	if out, ok := tmux("rename-session", "-t", "=dev", "other"); !ok {
+		t.Fatalf("rename-session: %s", out)
+	}
+
+	if got, _ := enterTarget(t, m, tmux); got != want {
+		t.Errorf("enter targets %q, want %q", got, want)
+	}
+}
+
+func TestEnterAfterExternalKillIntegration(t *testing.T) {
+	tmux := startPrivateTmux(t, "dev", "dev-api")
+	m := loadModel(t, "dev")
+	if out, ok := tmux("kill-session", "-t", "=dev"); !ok {
+		t.Fatalf("kill-session: %s", out)
+	}
+
+	if got, ok := enterTarget(t, m, tmux); ok {
+		t.Errorf("enter on a killed session must not reach another session, got %q", got)
+	}
+}
+
+func TestRenameKilledSessionLeavesOthersIntegration(t *testing.T) {
+	tmux := startPrivateTmux(t, "dev", "dev-api")
+	m := loadModel(t, "dev")
+	if out, ok := tmux("kill-session", "-t", "=dev"); !ok {
+		t.Fatalf("kill-session: %s", out)
+	}
+
+	m, _ = pressKey(m, "r").(model)
+	m.newName = "oops"
+	m, _ = pressKey(m, "enter").(model)
+	if m.createErr == "" {
+		t.Error("expected an error when renaming a killed session")
+	}
+	if _, ok := sessionIDs(t, tmux)["dev-api"]; !ok {
+		t.Error("renaming a killed session must not rename dev-api")
+	}
+}
+
+// Terminals deliver pasted text as one message holding several runes. Pasted
+// words that match a key name, such as "esc", are text and not that key.
+func TestPasteIntoNameInputs(t *testing.T) {
+	for _, text := range []string{"z.app", "café", "esc", "enter", "backspace"} {
+		t.Run(text, func(t *testing.T) {
+			// Not pressKey, which would send the real key for these names.
+			paste := func(m model) model {
+				updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text)})
+				return updated.(model)
+			}
+			list := initialModel([]Session{{ID: "$0", Name: "alpha"}})
+
+			m, _ := pressKey(list, "r").(model)
+			m = paste(m)
+			if want := "alpha" + text; !m.renaming || m.newName != want {
+				t.Errorf("rename input = %q (renaming=%v), want %q", m.newName, m.renaming, want)
+			}
+
+			m, _ = pressKey(list, "n").(model)
+			m = paste(m)
+			if !m.creating || m.newSessionName != text {
+				t.Errorf("create input = %q (creating=%v), want %q", m.newSessionName, m.creating, text)
+			}
+		})
+	}
+}
+
+func TestNameInputSpaceAndIgnoredKeys(t *testing.T) {
+	m, _ := pressKey(initialModel(nil), "n").(model)
+	for _, msg := range []tea.KeyMsg{
+		{Type: tea.KeyRunes, Runes: []rune("a")},
+		{Type: tea.KeySpace, Runes: []rune(" ")},
+		{Type: tea.KeyRunes, Runes: []rune("x"), Alt: true},
+		{Type: tea.KeyUp},
+		{Type: tea.KeyTab},
+		{Type: tea.KeyRunes, Runes: []rune("b")},
+	} {
+		updated, _ := m.Update(msg)
+		m = updated.(model)
+	}
+	if m.newSessionName != "a b" {
+		t.Errorf("create input = %q, want %q", m.newSessionName, "a b")
+	}
+}
+
+// Errors about a session that no longer exists must name it the way the user
+// sees it, not by tmux ID, including when it was the server's last session.
+func TestClosedSessionErrorsUseNameIntegration(t *testing.T) {
+	for _, names := range [][]string{{"dev", "dev-api"}, {"dev"}} {
+		t.Run(fmt.Sprintf("%d sessions", len(names)), func(t *testing.T) {
+			tmux := startPrivateTmux(t, names...)
+			m := loadModel(t, "dev")
+			if out, ok := tmux("kill-session", "-t", "=dev"); !ok {
+				t.Fatalf("kill-session: %s", out)
+			}
+			const want = `session "dev" no longer exists`
+
+			// Safe to call for real: the missing session is reported before
+			// this process would be replaced.
+			setInsideTmux(t, false)
+			if err := activateSelected(pressKey(m, "enter")); err == nil || err.Error() != want {
+				t.Errorf("attach error = %v, want %s", err, want)
+			}
+			if err := switchClient(m.sessions[m.cursor]); err == nil || err.Error() != want {
+				t.Errorf("switch error = %v, want %s", err, want)
+			}
+
+			m, _ = pressKey(m, "r").(model)
+			m.newName = "oops"
+			m, _ = pressKey(m, "enter").(model)
+			if m.createErr != want {
+				t.Errorf("rename error = %q, want %s", m.createErr, want)
+			}
+		})
+	}
+}
+
+// terminal is a real terminal running tmgr: a pane of a second tmux server.
+type terminal struct {
+	t    *testing.T
+	tmux func(args ...string) (string, bool)
+}
+
+// startInTerminal runs tmgr in a real terminal against the private server of
+// startPrivateTmux, which must have been called first.
+func startInTerminal(t *testing.T, tmux func(...string) (string, bool), args string) terminal {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate test binary: %v", err)
+	}
+	outer := func(args ...string) (string, bool) {
+		return tmux(append([]string{"-L", "outer", "-f", "/dev/null"}, args...)...)
+	}
+	t.Cleanup(func() { outer("kill-server") })
+	command := fmt.Sprintf("env -u TMUX TERM=screen TMGR_TEST_RUN_MAIN=1 '%s' %s; sleep 60", exe, args)
+	if out, ok := outer("new-session", "-d", "-s", "host", "-x", "100", "-y", "30", command); !ok {
+		t.Fatalf("start terminal: %s", out)
+	}
+	return terminal{t: t, tmux: outer}
+}
+
+// waitFor polls until get returns a value containing want.
+func waitFor(t *testing.T, what, want string, get func() string) {
+	t.Helper()
+	var got string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if got = get(); strings.Contains(got, want) {
+			return
+		}
+	}
+	t.Fatalf("%s: want %q, got:\n%s", what, want, got)
+}
+
+func (term terminal) waitScreen(want string) {
+	term.t.Helper()
+	waitFor(term.t, "screen", want, func() string {
+		out, _ := term.tmux("capture-pane", "-p", "-t", "host")
+		return out
+	})
+}
+
+// send presses one key, given by its tmux key name.
+func (term terminal) send(key string) {
+	term.t.Helper()
+	if out, ok := term.tmux("send-keys", "-t", "host", key); !ok {
+		term.t.Fatalf("send-keys %q: %s", key, out)
+	}
+}
+
+func (term terminal) paste(text string) {
+	term.t.Helper()
+	if out, ok := term.tmux("set-buffer", text, ";", "paste-buffer", "-t", "host"); !ok {
+		term.t.Fatalf("paste %q: %s", text, out)
+	}
+}
+
+// waitClient waits until the client of the private server shows session id.
+func waitClient(t *testing.T, tmux func(...string) (string, bool), id string) {
+	t.Helper()
+	waitFor(t, "attached session", "["+id+"]", func() string {
+		out, _ := tmux("list-clients", "-F", "[#{session_id}]")
+		return out
+	})
+}
+
+// End to end: rename with a pasted name, attach, then switch from inside tmux.
+func TestTerminalRenameAttachSwitchIntegration(t *testing.T) {
+	tmux := startPrivateTmux(t, "alpha", "beta", "gamma")
+	ids := sessionIDs(t, tmux)
+	term := startInTerminal(t, tmux, "")
+
+	term.waitScreen("> alpha")
+	term.send("r")
+	term.waitScreen("Rename session to: alpha")
+	term.paste(".app")
+	term.waitScreen("Rename session to: alpha.app")
+	for range "alpha.app" {
+		term.send("BSpace")
+	}
+	term.waitScreen("Rename session to: █")
+	term.paste("z.app")
+	term.waitScreen("Rename session to: z.app")
+	term.send("Enter")
+	term.waitScreen("> z.app")
+	term.send("Enter")
+	waitClient(t, tmux, ids["alpha"])
+
+	// Run tmgr inside the attached session; its first entry is beta.
+	exe, _ := os.Executable()
+	if out, ok := tmux("new-window", "-t", ids["alpha"]+":", "env TMGR_TEST_RUN_MAIN=1 '"+exe+"'"); !ok {
+		t.Fatalf("new-window: %s", out)
+	}
+	term.waitScreen("> beta")
+	term.send("Down")
+	term.waitScreen("> gamma")
+	term.send("Enter")
+	waitClient(t, tmux, ids["gamma"])
+}
+
+func TestTerminalAttachClosedSessionIntegration(t *testing.T) {
+	tmux := startPrivateTmux(t, "dev", "dev-api")
+	term := startInTerminal(t, tmux, "")
+	term.waitScreen("> dev ")
+	if out, ok := tmux("kill-session", "-t", "=dev"); !ok {
+		t.Fatalf("kill-session: %s", out)
+	}
+	term.send("Enter")
+	term.waitScreen(`session "dev" no longer exists`)
+}
+
+func TestTerminalAttachByNameIntegration(t *testing.T) {
+	for _, name := range []string{"dev", "z.app", "z:app"} {
+		t.Run(name, func(t *testing.T) {
+			tmux := startPrivateTmux(t, "alpha", "dev-api", name)
+			// Other tmux versions may store a different name for '.' and ':'.
+			ids := sessionIDs(t, tmux)
+			for stored, id := range ids {
+				if stored != "alpha" && stored != "dev-api" {
+					startInTerminal(t, tmux, "'"+stored+"'")
+					waitClient(t, tmux, id)
+				}
+			}
+		})
+	}
+}
+
+// --attach must create the session once and reach that same session afterwards,
+// never one with a similar name.
+func TestAttachOrCreateIntegration(t *testing.T) {
+	for _, name := range []string{"dev", "z.app", "z:app"} {
+		t.Run(name, func(t *testing.T) {
+			tmux := startPrivateTmux(t, "alpha", "dev-api")
+			attached, _ := stubActivation(t, nil, nil)
+
+			for i := 0; i < 2; i++ {
+				if code, stdout, stderr := runCLI(t, "--attach", name); code != 0 {
+					t.Fatalf("exit %d: %s%s", code, stdout, stderr)
+				}
+			}
+			ids := sessionIDs(t, tmux)
+			if len(ids) != 3 {
+				t.Errorf("expected one created session, got %v", ids)
+			}
+			for _, id := range *attached {
+				if id == ids["alpha"] || id == ids["dev-api"] {
+					t.Errorf("attached to %s, an unrelated session of %v", id, ids)
+				}
+			}
+			if len(*attached) != 2 || (*attached)[0] != (*attached)[1] {
+				t.Errorf("expected the same session twice, got %v", *attached)
+			}
+		})
+	}
+}
+
+func TestTerminalAttachOrCreateIntegration(t *testing.T) {
+	tmux := startPrivateTmux(t, "alpha", "dev-api")
+	startInTerminal(t, tmux, "--attach dev")
+	waitFor(t, "attached session", "[dev]", func() string {
+		out, _ := tmux("list-clients", "-F", "[#{session_name}]")
+		return out
+	})
 }
